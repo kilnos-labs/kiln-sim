@@ -8,8 +8,18 @@
   <body>
     <header class="top">
       <h1>Kiln printer simulator</h1>
-      <span id="printer-name" class="printer-name"></span>
+      <select id="printer-pick" class="printer-pick" aria-label="Printer"></select>
+      <span id="cards-menu-host"></span>
       <span class="hint">Drop a .gcode file anywhere to add it</span>
+      <span class="top-right">
+        <span id="sim-version" class="sim-version"></span>
+        <button id="sim-pause" class="top-btn" type="button" aria-label="Pause the simulation">
+          <svg viewBox="0 0 24 24" aria-hidden="true"></svg>
+        </button>
+        <button id="power" class="power-btn" type="button" aria-label="Power" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+        </button>
+      </span>
     </header>
     <main id="stage" class="stage">
       <div class="view-box">
@@ -18,7 +28,7 @@
         <button id="clear-bed" class="view-btn" type="button">Clear the bed</button>
         <p class="orbit-hint">Drag to orbit, scroll to zoom, right-drag to pan</p>
       </div>
-      <aside class="screen-col" aria-label="Printer touchscreen">
+      <aside class="screen-col" id="cards" aria-label="The printer's screen, console and settings">
         <div id="device" class="device">
           <div class="bezel"><div id="screen"></div></div>
         </div>

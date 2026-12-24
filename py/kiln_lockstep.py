@@ -16,7 +16,7 @@
 #
 # Copyright (C) 2026  Hunter Laux
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import logging, os, sys, types
+import logging, os, sys, time, types
 
 import js
 from pyodide.ffi import run_sync
@@ -105,6 +105,91 @@ subprocess.call = _no_processes
 
 
 ######################################################################
+# A printer host's speed: klippy's work charged to the printer's clock
+######################################################################
+
+# klippy's own work takes no printer time in lockstep (the board waits
+# while it runs). On the printer it does: a slower host leaves the board
+# running on while klippy thinks, and too slow a host is late with its
+# commands ("Timer too close"). With a host chosen (the page's Printer
+# host: kilnHost.chargeHost), the wall time klippy works between pauses,
+# times how much slower that host runs Python than this tab, passes on
+# the printer's clock before klippy's commands go out.
+
+# The hosts' Python, measured on the printers running Kiln OS (2026-12-21):
+# ms for a 2,000,000-step loop and for 10 JSON round trips of 20,000
+# small objects (server/README.md)
+HOST_BENCH = {'t1': (5724., 5856.), 'v400': (4336., 3986.)}
+_here = [None]  # this tab's Python on the same work (measured once)
+
+
+def _bench_here():
+    import json as _json
+    t = time.perf_counter()
+    x = 0
+    for i in range(500000):
+        x += i * i % 7
+    loop = (time.perf_counter() - t) * 1000 * 4
+    t = time.perf_counter()
+    d = [{"a": i, "b": str(i), "c": [i, i]} for i in range(20000)]
+    for _ in range(3):
+        _json.loads(_json.dumps(d))
+    js_ms = (time.perf_counter() - t) * 1000 * 10 / 3
+    logging.info("lockstep: this tab's Python: loop %.0f ms, JSON %.0f ms"
+                 " (the hosts' scale)", loop, js_ms)
+    return loop, js_ms
+
+
+class _Charge:
+    def __init__(self):
+        self.mark = time.perf_counter()
+        self.owed = 0.
+        self.host = None
+        self.factor = 0.
+        # klippy's load, reported to the page every 0.5 s of printer time:
+        # its work here and as charged, over the printer time it covered
+        self.span_from = None
+        self.work = self.charged = 0.
+    def _factor(self, host):
+        if host not in HOST_BENCH:
+            return 0.
+        if _here[0] is None:
+            _here[0] = _bench_here()
+            self.mark = time.perf_counter()  # (the bench isn't klippy's)
+        h, me = HOST_BENCH[host], _here[0]
+        return (h[0] + h[1]) / (me[0] + me[1])
+    def take(self):
+        # klippy's work since the board last ran, as printer time to pass
+        now = time.perf_counter()
+        w = now - self.mark
+        self.mark = now
+        host = getattr(js.kilnHost, 'chargeHost', None) or None
+        if host != self.host:
+            self.host, self.factor = host, self._factor(host)
+            self.owed = 0.
+        self.work += w
+        c = w * self.factor
+        self.charged += c
+        self.owed += c
+        # (a little at a time would cost a board run for each)
+        if self.owed < 0.0002:
+            return 0.
+        c, self.owed = self.owed, 0.
+        return c
+    def ran(self, t):
+        # the board ran (to printer time t): klippy's clock starts again
+        self.mark = time.perf_counter()
+        if self.span_from is None:
+            self.span_from = t
+        elif t - self.span_from >= 0.5:
+            span = t - self.span_from
+            report = getattr(js.kilnHost, 'klippyLoad', None)
+            if report is not None:
+                report(self.work / span, self.charged / span if self.host else -1.)
+            self.span_from, self.work, self.charged = t, 0., 0.
+
+
+######################################################################
 # The reactor: sleeping is letting the board run
 ######################################################################
 
@@ -112,6 +197,7 @@ class LockstepReactor(reactor.PollReactor):
     def __init__(self):
         reactor.PollReactor.__init__(self)
         self.serial_readers = []
+        self._charge = _Charge()
         self._set_time(run_sync(js.kilnHost.parkTime()))
     def _set_time(self, t):
         ffi_lib.kiln_set_monotonic(t)
@@ -124,6 +210,16 @@ class LockstepReactor(reactor.PollReactor):
     def _advance(self, waketime):
         t = run_sync(js.kilnHost.advance(waketime))
         self._set_time(t)
+        self._charge.ran(t)
+    def _pay(self):
+        # klippy's work on a slower host: the board runs on by it before
+        # what klippy queued meanwhile goes out (so it goes out late)
+        c = self._charge.take()
+        if not c:
+            return
+        target = self.monotonic() + c
+        while self.monotonic() < target:
+            self._advance(target)
     def _spin_check(self, res):
         # Klippy's clock only moves when it pauses here; a loop that never
         # pauses (a timer always due, an fd always ready) stops the printer.
@@ -155,6 +251,7 @@ class LockstepReactor(reactor.PollReactor):
             waketime += 0.000001
         return reactor.PollReactor.pause(self, waketime)
     def _check_fd_activity(self, timeout):
+        self._pay()
         sq_next = self._pump()
         res = reactor.PollReactor._check_fd_activity(self, 0.)
         if timeout <= 0.:
@@ -168,6 +265,7 @@ class LockstepReactor(reactor.PollReactor):
             self._pump()
         return reactor.PollReactor._check_fd_activity(self, 0.)
     def _sys_pause(self, waketime):
+        self._pay()
         while self.monotonic() < waketime:
             self._advance(waketime)
             self._pump()
@@ -320,14 +418,104 @@ class _ApiSock:
         pass
 
 def _connect_api(printer, api_fd):
+    # A client when bytes come; one that reads the end of the stream (the
+    # page's apiReset: a new Moonraker connection, server/ in the repo)
+    # closes, and the next bytes get a new one, as a new socket would
     import webhooks
-    sconn = printer.lookup_object('webhooks').sconn
-    client = webhooks.ClientConnection(sconn, _ApiSock(api_fd))
-    sconn.clients[client.uid] = client
+    reactor = printer.get_reactor()
+    wh = printer.lookup_object('webhooks')
+    sconn = wh.sconn
+    # klippy's source is /klippy here, so it names / as its path, and a real
+    # Moonraker reserves that (no uploads anywhere): a path of its own
+    info = wh.get_callback('info')
+    def handle_info(web_request):
+        info(web_request)
+        if isinstance(web_request.response, dict):
+            web_request.response['klipper_path'] = '/opt/kiln-sim/klippy'
+    wh._endpoints['info'] = handle_info
+    sock = _ApiSock(api_fd)
+    listening = [None]
+    class Client(webhooks.ClientConnection):
+        def close(self):
+            was_open = not self.is_closed()
+            webhooks.ClientConnection.close(self)
+            if was_open:
+                listen()
+    def accept(eventtime):
+        reactor.unregister_fd(listening[0])
+        listening[0] = None
+        client = Client(sconn, sock)
+        sconn.clients[client.uid] = client
+    def listen():
+        listening[0] = reactor.register_fd(api_fd, accept)
+    listen()
 
-def run(config_file):
+# A real Moonraker's G-code files (server/): when a print starts, the file
+# comes from Moonraker's gcodes folder (fetched by the page) into
+# virtual_sdcard's, so the files HelixScreen and slicers see print. A file
+# Moonraker doesn't have is left to virtual_sdcard, which says so.
+def _files_from_moonraker(printer):
+    # after the config loads: virtual_sdcard isn't there before
+    printer.register_event_handler(
+        'klippy:connect', lambda: _wrap_load_file(printer))
+
+def _wrap_load_file(printer):
+    vsd = printer.lookup_object('virtual_sdcard', None)
+    if vsd is None or not hasattr(js.kilnHost, 'fetchGcode'):
+        return
+    load = vsd._load_file
+    def _load_file(gcmd, filename, check_subdirs=False):
+        name = filename.lstrip('/')
+        path = os.path.join(vsd.sdcard_dirname, name)
+        try:
+            if run_sync(js.kilnHost.fetchGcode(name, path)):
+                logging.info("kiln: %s from Moonraker", name)
+        except Exception:
+            logging.exception("kiln: fetching %s from Moonraker", name)
+        return load(gcmd, filename, check_subdirs)
+    vsd._load_file = _load_file
+
+def _no_resource():
+    # Pyodide has no resource module; Kiln's ad5x_mlock imports it and
+    # takes an OSError from getrlimit as 'no limit known'
+    if 'resource' in sys.modules:
+        return
+    try:
+        import resource  # noqa: F401
+    except ImportError:
+        m = types.ModuleType('resource')
+        m.RLIMIT_MEMLOCK, m.RLIM_INFINITY = 8, -1
+        def getrlimit(which):
+            raise OSError('no rlimits in the browser')
+        m.getrlimit = getrlimit
+        sys.modules['resource'] = m
+
+def _config_extras(config_file):
+    # a config that brings Kiln extras of its own (its first line:
+    # "# kiln-sim: extras <dir>", py/kiln_flsun_config.py): them over
+    # klippy's, before klippy loads any (this tab's FS only)
+    import shutil
+    with open(config_file) as f:
+        first = f.readline().split()
+    if first[:3] != ['#', 'kiln-sim:', 'extras'] or len(first) < 4:
+        return
+    src = os.path.join(os.path.dirname(config_file), first[3])
+    dst = os.path.join(os.path.dirname(klippy.__file__), 'extras')
+    for name in sorted(os.listdir(src)):
+        if name.endswith('.py'):
+            shutil.copy(os.path.join(src, name), os.path.join(dst, name))
+    logging.info("kiln: extras from %s", src)
+
+def run(config_file, hostname=None):
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                         format='%(message)s')
+    _no_resource()
+    _config_extras(config_file)
+    if hostname:
+        # the printer's own host name (klippy's info, as Moonraker and
+        # HelixScreen see it: HelixScreen knows printers by it)
+        import socket
+        socket.gethostname = lambda: hostname
     # klippy's G-code terminal: the page's lines in, responses out
     gcode_fd = os.open('/dev/kiln-gcode', os.O_RDWR | os.O_NONBLOCK)
     api_fd = (os.open('/dev/kiln-api', os.O_RDWR | os.O_NONBLOCK)
@@ -341,7 +529,12 @@ def run(config_file):
         printer = klippy.Printer(r, None, start_args)
         _publish_status(printer)
         if api_fd is not None:
+            # a new klippy: a real Moonraker's connection ends, it connects
+            # again (the page's bridge, when there is one)
+            if hasattr(js.kilnHost, 'klippyStarted'):
+                js.kilnHost.klippyStarted()
             _connect_api(printer, api_fd)
+            _files_from_moonraker(printer)
         res = printer.run()
         if res in ['exit', 'error_exit']:
             return res

@@ -4,7 +4,8 @@
 // Coordinates: printer X -> three x, printer Y -> three -z, printer Z ->
 // three y (up). The nozzle stays at a fixed height; the bed sits Z below
 // it, carrying the printed part. The Creator 5 Pro has its own detailed
-// model (creator5.ts); other printers get the generic one here.
+// model (creator5.ts), a delta has deltaview.ts (its bed stays put, the
+// head moves in Z); other printers get the generic one here.
 //
 // Copyright (C) 2026  Hunter Laux
 // This file may be distributed under the terms of the GNU GPLv3 license.
@@ -14,6 +15,13 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Deposit, SimPrinter } from '../sim/printer';
 import { Creator5Model } from './creator5';
 import { Christmas } from '../xmas/snow';
+import { DeltaModel } from './deltaview';
+
+// A printer-specific model: its parts the scene moves and lights
+type PrinterModel = Pick<Creator5Model, 'root' | 'bed' | 'beam' | 'head' | 'bedHeat' | 'nozzleTip' | 'fanBlades' | 'nozzleY' | 'partY'> & {
+  fixedBed?: boolean; // the bed doesn't move in Z (a delta)
+  update(pos: ArrayLike<number>, dt: number, printer: SimPrinter): void;
+};
 
 const LINE_W = 0.45;
 const LINE_H = 0.2;
@@ -47,7 +55,7 @@ export class PrinterScene {
   private pulleys: THREE.Group[] = [];
   private belts!: THREE.LineSegments;
   private printer!: SimPrinter;
-  private model: Creator5Model | null = null; // a printer-specific model
+  private model: PrinterModel | null = null; // a printer-specific model
   private userMoved = false; // the camera was moved by the user
   private christmas: Christmas | null = null; // Christmas week's snow and lights
   private christmasStill: boolean | null = null; // null: not Christmas week
@@ -126,7 +134,8 @@ export class PrinterScene {
   }
 
   private build(): void {
-    if (this.printer.profile.id === 'creator5pro') this.buildCreator5();
+    if (this.printer.profile.id === 'creator5pro') this.buildModel(new Creator5Model(this.printer.profile));
+    else if (this.printer.profile.kinematics === 'delta') this.buildModel(new DeltaModel(this.printer.profile));
     else this.buildGeneric();
     // the extruded part
     this.active = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), this.mat(this.filamentColor, { roughness: 0.5 }));
@@ -134,9 +143,16 @@ export class PrinterScene {
     this.part.add(this.active);
   }
 
-  private buildCreator5(): void {
-    const m = new Creator5Model(this.printer.profile);
+  private powered = true;
+  /** The printer's power (the top bar's button): a model's touchscreen dark without it */
+  setPowered(on: boolean): void {
+    this.powered = on;
+    (this.model as { setPowered?: (on: boolean) => void } | null)?.setPowered?.(on);
+  }
+
+  private buildModel(m: PrinterModel): void {
     this.model = m;
+    (m as { setPowered?: (on: boolean) => void }).setPowered?.(this.powered);
     this.nozzleY = m.nozzleY;
     this.bed = m.bed;
     this.beam = m.beam;
@@ -273,7 +289,8 @@ export class PrinterScene {
     const sphere = new THREE.Box3().setFromObject(this.root).getBoundingSphere(new THREE.Sphere());
     const vfov = THREE.MathUtils.degToRad(this.camera.fov);
     const hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.camera.aspect);
-    const dist = (sphere.radius / Math.sin(Math.min(vfov, hfov) / 2)) * 0.9;
+    // a tall delta fills its sphere top to bottom: no closer than the sphere
+    const dist = (sphere.radius / Math.sin(Math.min(vfov, hfov) / 2)) * (this.model?.fixedBed ? 1.02 : 0.9);
     // the Creator 5's door is on -Y (three +z): from there, a little toward the docks (+X)
     const dir = (this.model ? new THREE.Vector3(0.45, 0.5, 1) : new THREE.Vector3(1, 0.45, 0.45)).normalize();
     this.controls.target.copy(sphere.center);
@@ -368,7 +385,7 @@ export class PrinterScene {
       this.active.visible = true;
     } else this.active.visible = false;
     // moving parts
-    this.bed.position.y = this.nozzleY - pos[2];
+    if (!this.model?.fixedBed) this.bed.position.y = this.nozzleY - pos[2];
     if (this.model) this.model.update(pos, dt, pr);
     else {
       this.beam.position.z = -pos[1];

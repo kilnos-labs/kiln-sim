@@ -1,0 +1,152 @@
+# The real HelixScreen on kiln-sim's emulated printers (server/README.md):
+# Moonraker with the bridge to the tab's klippy, and HelixScreen's home
+# server build on that Moonraker, one for each panel size (HelixScreen
+# picks its layout at start) and each version the page offers:
+#   kiln: the version Kiln OS builds into its image (kiln-os
+#         buildroot/package/helixscreen/helixscreen.mk: HELIXSCREEN_VERSION)
+#         on :7130 (T1, 480x272), :7131 (V400, 1024x600), :7132 (C5, 800x480)
+#   dev:  HelixScreen's dev builds on :7133, :7134, :7135
+# All of them stay on Moonraker, so the page swaps screens (and versions)
+# without the printer noticing. It frames one at /helixscreen/<ver>/<w>x<h>/.
+#   docker compose -f server/docker-compose.yml up -d --build
+# A second stack on other ports and names, for tests that mustn't take the
+# page's (server/test.env; a dev server for it: KS_ENV=server/test.env):
+#   docker compose --env-file server/test.env -f server/docker-compose.yml up -d --build
+name: ${KS_PROJECT:-kiln-sim-helix}
+x-helixscreen: &helixscreen
+  restart: unless-stopped
+  depends_on: [moonraker]
+  # The printer this screen is for, set on each start. HelixScreen detects
+  # the printer (klippy's host name and objects, printer_database.json)
+  # only when it has none saved, and every screen here is on the one
+  # Moonraker: each would save whichever printer ran first. And the time
+  # zone of the page that shows it (limits.py /timezone writes it to
+  # /config/kiln-sim-timezone): this server's is UTC, the printer's is the
+  # owner's. Set before HelixScreen starts, as it saves its settings on exit.
+  entrypoint:
+    - sh
+    - -c
+    - |
+      f=/config/settings.json
+      [ -e "$$f" ] || cp /opt/helixscreen/homeserver-settings.json "$$f"
+      z=$$(cat /config/kiln-sim-timezone 2>/dev/null || true)
+      jq --arg t "$$HELIX_PRINTER_TYPE" --arg n "$$HELIX_PRINTER_NAME" --arg z "$$z" \
+        ".printers.default.type = \$$t | .printers.default.printer_name = \$$n | .printers.default.printer_image = null | if \$$z != \"\" then .display.timezone = \$$z else . end" \
+        "$$f" >/tmp/settings.json && cp /tmp/settings.json "$$f"
+      exec /usr/local/bin/homeserver-entrypoint.sh
+services:
+  # the printer's host on these containers: CPU and memory limits as on
+  # the printer, and their load (limits.py; the page at /kiln-limits/).
+  # It has Docker's socket (it updates the kiln-sim containers only), so
+  # it listens on this machine only.
+  limits:
+    image: python:3.12-slim
+    container_name: ${KS_PREFIX:-kiln-sim-}limits
+    restart: unless-stopped
+    command: ["python3", "/server/limits.py"]
+    ports:
+      - "127.0.0.1:${KS_LIMITS:-7128}:7128"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./limits.py:/server/limits.py:ro
+      - limits-state:/state
+    environment:
+      KS_PREFIX: ${KS_PREFIX:-kiln-sim-}
+      KS_PROJECT: ${KS_PROJECT:-kiln-sim-helix}
+  moonraker:
+    build: .
+    container_name: ${KS_PREFIX:-kiln-sim-}moonraker
+    restart: unless-stopped
+    ports:
+      # on the LAN: slicers send prints here (OrcaSlicer: http://<host>:7125)
+      - "${KS_MOONRAKER:-7125}:7125"
+      - "127.0.0.1:${KS_BRIDGE:-7127}:7127"
+    volumes:
+      - moonraker-data:/data
+  helix-kiln-480x272:
+    <<: *helixscreen
+    image: ${KS_HELIX_KILN_FLSUN:-kiln-sim/helixscreen-homeserver:kiln-flsun}
+    container_name: ${KS_PREFIX:-kiln-sim-}helix-kiln-480x272
+    environment:
+      PRINTER_URL: moonraker:7125
+      SCREEN_SIZE: 480x272
+      HELIX_PRINTER_TYPE: FLSUN T1 Pro   # printer_database.json's name
+      HELIX_PRINTER_NAME: FLSun T1 (sim)
+    ports:
+      - "${KS_HELIX_KILN_480X272:-7130}:7130"
+    volumes:
+      - helix-kiln-480x272:/config
+  helix-kiln-1024x600:
+    <<: *helixscreen
+    image: ${KS_HELIX_KILN_FLSUN:-kiln-sim/helixscreen-homeserver:kiln-flsun}
+    container_name: ${KS_PREFIX:-kiln-sim-}helix-kiln-1024x600
+    environment:
+      PRINTER_URL: moonraker:7125
+      SCREEN_SIZE: 1024x600
+      HELIX_PRINTER_TYPE: FLSUN V400   # printer_database.json's name
+      HELIX_PRINTER_NAME: FLSun V400 (sim)
+    ports:
+      - "${KS_HELIX_KILN_1024X600:-7131}:7130"
+    volumes:
+      - helix-kiln-1024x600:/config
+  helix-kiln-800x480:
+    <<: *helixscreen
+    image: ${KS_HELIX_KILN_C5:-kiln-sim/helixscreen-homeserver:kiln-c5}
+    container_name: ${KS_PREFIX:-kiln-sim-}helix-kiln-800x480
+    environment:
+      PRINTER_URL: moonraker:7125
+      SCREEN_SIZE: 800x480
+      HELIX_PRINTER_TYPE: FlashForge Creator 5 Pro   # printer_database.json's name
+      HELIX_PRINTER_NAME: Flashforge Creator 5 Pro (sim)
+    ports:
+      - "${KS_HELIX_KILN_800X480:-7132}:7130"
+    volumes:
+      - helix-kiln-800x480:/config
+  helix-dev-480x272:
+    <<: *helixscreen
+    image: ghcr.io/prestonbrown/helixscreen-homeserver:dev
+    container_name: ${KS_PREFIX:-kiln-sim-}helix-dev-480x272
+    environment:
+      PRINTER_URL: moonraker:7125
+      SCREEN_SIZE: 480x272
+      HELIX_PRINTER_TYPE: FLSUN T1 Pro   # printer_database.json's name
+      HELIX_PRINTER_NAME: FLSun T1 (sim)
+    ports:
+      - "${KS_HELIX_DEV_480X272:-7133}:7130"
+    volumes:
+      - helix-dev-480x272:/config
+  helix-dev-1024x600:
+    <<: *helixscreen
+    image: ghcr.io/prestonbrown/helixscreen-homeserver:dev
+    container_name: ${KS_PREFIX:-kiln-sim-}helix-dev-1024x600
+    environment:
+      PRINTER_URL: moonraker:7125
+      SCREEN_SIZE: 1024x600
+      HELIX_PRINTER_TYPE: FLSUN V400   # printer_database.json's name
+      HELIX_PRINTER_NAME: FLSun V400 (sim)
+    ports:
+      - "${KS_HELIX_DEV_1024X600:-7134}:7130"
+    volumes:
+      - helix-dev-1024x600:/config
+  helix-dev-800x480:
+    <<: *helixscreen
+    image: ghcr.io/prestonbrown/helixscreen-homeserver:dev
+    container_name: ${KS_PREFIX:-kiln-sim-}helix-dev-800x480
+    environment:
+      PRINTER_URL: moonraker:7125
+      SCREEN_SIZE: 800x480
+      HELIX_PRINTER_TYPE: FlashForge Creator 5 Pro   # printer_database.json's name
+      HELIX_PRINTER_NAME: Flashforge Creator 5 Pro (sim)
+    ports:
+      - "${KS_HELIX_DEV_800X480:-7135}:7130"
+    volumes:
+      - helix-dev-800x480:/config
+volumes:
+  limits-state:
+  moonraker-data:
+  helix-kiln-480x272:
+  helix-kiln-1024x600:
+  helix-kiln-800x480:
+  helix-dev-480x272:
+  helix-dev-1024x600:
+  helix-dev-800x480:

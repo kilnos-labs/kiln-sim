@@ -23,12 +23,18 @@ import heaterWasm from '../mcu/wasm/heater.wasm?url';
 import mainDict from '../mcu/wasm/main.dict?raw';
 import eboardDict from '../mcu/wasm/eboard.dict?raw';
 import heaterDict from '../mcu/wasm/heater.dict?raw';
+import { readDisk, writeDisk, type DiskFiles } from './disk';
 
 export type ToKlipper =
-  | { kind: 'start'; pyodide: string; speed: number; motors: 'demo' | 'foc'; plantModel?: boolean }
+  | { kind: 'start'; pyodide: string; speed: number; motors: 'demo' | 'foc'; plantModel?: boolean; disk?: DiskFiles }
   | { kind: 'gcode'; line: string }
   | { kind: 'file'; name: string; text: string }
   | { kind: 'speed'; speed: number }
+  | { kind: 'pause'; paused: boolean }
+  // the printer host klippy's work is charged as (null: none)
+  | { kind: 'host'; host: string | null }
+  // the plug pulled: the disk as it is, and nothing more runs
+  | { kind: 'power-off' }
   // HelixScreen's WebSocket to Moonraker (src/helix/): a client opens,
   // sends a JSON-RPC frame, closes
   | { kind: 'moon'; client: number; op: 'open' | 'send' | 'close'; text?: string }
@@ -52,7 +58,10 @@ export type FromKlipper =
   // its answer
   | { kind: 'http'; id: number; status: number; type: string; body: Uint8Array }
   // the head's last seconds, every lockstep step: [t s, x, y] (null before the world runs)
-  | { kind: 'motion'; id: number; points: number[][] | null };
+  | { kind: 'motion'; id: number; points: number[][] | null }
+  | { kind: 'disk'; files: DiskFiles }
+  // klippy's load: its work here and as charged to the host (-1: none), per printer second
+  | { kind: 'load'; here: number; host: number };
 
 // the config as the image has it (py/stage_kiln.sh)
 const CONFIG = '/home/klipper/printer_data/config/printer.cfg';
@@ -60,13 +69,16 @@ const CONFIG = '/home/klipper/printer_data/config/printer.cfg';
 const GCODES = '/home/klipper/printer_data/gcodes';
 
 const post = (m: FromKlipper) => (self as unknown as Worker).postMessage(m);
-let host: { gcode(l: string): void; run(c: string): Promise<unknown>; api(m: unknown): void } | null = null;
+let host: { gcode(l: string): void; run(c: string): Promise<unknown>; api(m: unknown): void; setChargeHost(h: string | null): void } | null = null;
 const pending: string[] = [];
 let recentMotion: ((seconds: number) => number[][]) | null = null;
 let speed = 1; // printer seconds per wall second, at most
+let paused = false; // the simulation held: klippy waits, so the boards do
+let dead = false; // the plug pulled
+let chargeHost: string | null = null; // the printer host klippy is charged as
 let base = { wall: 0, emu: 0 };
 let main: WasmBoard | null = null;
-let pyFS: { mkdirTree(p: string): void; writeFile(p: string, d: string): void } | null = null;
+let pyFS: Parameters<typeof readDisk>[0] | null = null;
 const pendingFiles: { name: string; text: string }[] = [];
 
 // Moonraker for HelixScreen (moonshim.ts): one per client, on klippy's API
@@ -203,6 +215,8 @@ async function start(m: Extract<ToKlipper, { kind: 'start' }>) {
   await py.loadPackage(['cffi', 'jinja2']);
   py.unpackArchive(await (await fetch(klippyZip)).arrayBuffer(), 'zip', { extractDir: '/' });
   pyFS = py.FS;
+  // back on after a power cut: the disk as the plug left it
+  if (m.disk) writeDisk(py.FS, m.disk);
   for (const f of pendingFiles.splice(0)) writeFile(f.name, f.text);
 
   const thermal = new C5Thermal({ heater, main: mb });
@@ -228,6 +242,11 @@ async function start(m: Extract<ToKlipper, { kind: 'start' }>) {
   let yielded = performance.now();
   const yieldNow = () => new Promise<void>((r) => { tick.port1.onmessage = () => r(); tick.port2.postMessage(0); });
   const pace = async (to: number) => {
+    if (dead) await new Promise(() => {}); // off: never again
+    if (paused) {
+      while (paused) await new Promise((r) => setTimeout(r, 50));
+      base = { wall: performance.now(), emu: to };
+    }
     const now = performance.now();
     const wait = base.wall + ((to - base.emu) * 1000) / speed - now;
     if (wait > 1) {
@@ -248,9 +267,11 @@ async function start(m: Extract<ToKlipper, { kind: 'start' }>) {
     py, boards, files: {}, pace, world,
     onResponse: (text: string) => post({ kind: 'response', text }),
     onStatus: (status: Record<string, Record<string, unknown>>) => post({ kind: 'status', status }),
+    onKlippyLoad: (here: number, h: number) => post({ kind: 'load', here, host: h }),
     onApi,
   });
   for (const l of pending.splice(0)) host.gcode(l);
+  host.setChargeHost(chargeHost);
   post({ kind: 'stage', text: '' });
   host.run(CONFIG).then(
     (r) => post({ kind: 'exit', result: String(r) }),
@@ -274,5 +295,13 @@ self.onmessage = (e: MessageEvent<ToKlipper>) => {
   } else if (m.kind === 'speed') {
     speed = m.speed;
     if (main) base = { wall: performance.now(), emu: main.parkTime() / 1e9 };
+  } else if (m.kind === 'pause') {
+    paused = m.paused;
+  } else if (m.kind === 'host') {
+    chargeHost = m.host;
+    host?.setChargeHost(chargeHost);
+  } else if (m.kind === 'power-off') {
+    dead = true;
+    post({ kind: 'disk', files: pyFS ? readDisk(pyFS) : [] });
   }
 };
