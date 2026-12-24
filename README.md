@@ -201,6 +201,123 @@ one core, or about 25x real time free-running.
 stops QEMU waking its main loop on every timer deadline under icount
 (the vCPU thread runs those timers itself).
 
+### The FLSun T1 and V400 mainboards
+
+`qemu/hw/arm/kiln_flsun.c` has two machines with the same chip and image,
+one board table each: `kiln-flsun-t1` (below) and `kiln-flsun-v400`
+(after the T1). `kiln-flsun-t1` is the FLSun T1 / T1 Pro
+mainboard: one STM32F103VE (Cortex-M3, 72 MHz), built on the Creator 5's
+N32G455 machine. Its link is USART3 (PB11/PB10, 250000 baud), and its
+application sits at 0x08007000, after the MKS boot loader, which isn't
+emulated. Also modeled: GPIO A-G in the STM32F1 layout, ADC1 and ADC2 in
+the STM32F1 layout (calibration done at once, the chip's temperature
+sensor on channel 16), the independent watchdog and the DWT cycle
+counter. The hotend (heater PA5, thermistor PA4 with a 510 Ohm pullup)
+and the bed (heater PA2, thermistor PA1) are thermal models, not yet
+fitted to a real T1. The tower endstops (PD4, PD14, PE10) and the probe
+(PA3) read open, and the filament sensor (PE7) reads "present". Pins come
+from FLSun's stock printer.cfg.
+
+The image is the `klipper.bin` that Kiln OS flashes
+(`stm32f103xe`, 8 MHz crystal, USART3, 28 KiB boot loader).
+`qemu/flsun_t1_image.sh` puts it in a flash image:
+
+```sh
+make OUT=<out>/ menuconfig   # in a Klipper tree: STM32F103, 28KiB bootloader, 8 MHz crystal, USART3 PB11/PB10, 250000 baud
+make OUT=<out>/
+qemu/flsun_t1_image.sh <out>/klipper.bin t1-flash.bin
+KILN_VCLOCK=/tmp/t1.vclock ICOUNT=shift=0,align=off,sleep=on qemu/run_flsun_t1.sh t1-flash.bin
+```
+
+`py/config/t1-stage-a.cfg` is the first config (no motion): with
+klippy on the emulated clock (`KILN_VCLOCK`), the board configures, the
+hotend reaches 200 C and holds it, the bed heats, and `mcu_temp` reads
+35 C. Images built from mainline Klipper and from Kiln's
+Klipper tree both run.
+
+The TMC5160s: each axis's driver sits on its own software SPI bus, as on
+the board (`[tmc5160 ...]`'s `spi_software_*` pins), in SPI mode 3 with
+40-bit datagrams. A reply carries the status byte and the register read
+before, or the data written before, which is how Klipper checks every
+write. The driver comes up as the chip does: GSTAT's reset flag set and
+CHOPCONF 0x10410150, so TOFF is 0 (the driver is off) at 256 microsteps.
+It moves only once Klipper has set it, by the microsteps its MRES gives,
+and with DEDGE on both edges of the step pin. Also modeled: IOIN (version
+0x30), DRV_STATUS (standstill, CS_ACTUAL from IHOLD_IRUN, no errors),
+TSTEP and MSCNT from the steps. The drivers keep their settings over an
+MCU reset. CHOPCONF changes are logged.
+
+The delta: the machine counts the step pulses through the drivers and
+moves the three carriages and the extruder. It uses FLSun's factory
+calibration (delta_radius 171.22, arms 335, the towers at 210.82, 329.33
+and 90 degrees, position_endstop 332). The endstops close at the top of
+the towers. The effector comes from the carriages as in Klipper's delta
+kinematics, and the probe closes 0.18 mm into a flat bed at z 0 (FLSun's
+z_offset -0.18). The carriages start 50 mm below the top and keep their
+places over a reset. The switches' changes and, once a second while
+anything moves, the positions are logged with the effector's position.
+The carriages' heights and the filament moved (mm) go to the bridge's
+`motor_angle[0-3]`. The step and SPI pins send no level events.
+
+`py/config/t1-stage-b.cfg` is the stock printer: its pins, its four
+TMC5160s and the factory calibration. In lockstep (Node, klippy in
+Pyodide):
+
+```sh
+node --experimental-wasm-jspi spike/lockstep_t1.mjs public/qemu/qemu-system-arm.js t1-flash.bin
+```
+
+klippy sets the drivers (32 microsteps on the towers, 16 on the extruder,
+DEDGE on), clears their reset flags at the first enable, and G28 homes in
+two touches to X0 Y0 Z332. PROBE at the center and at X60 Y40 reports
+contact at z -0.014 and -0.010, within one tower step of the bed.
+G1 E10 moves the filament 10 mm, and DUMP_TMC reads the driver back.
+Natively (`KILN_VCLOCK`), the drivers' first enable, a burst of
+synchronous SPI round trips, stalls klippy long enough to starve the
+homing move ("Timer too close"); enabling the steppers before G28 avoids
+it.
+
+In the page: `/?engine=emulated&printer=flsunt1` runs the T1 with klippy
+in lockstep (`public/fw/t1-flash.bin`, `/config/t1-stage-b.cfg`). The 3D
+view has a delta (`src/view/deltaview.ts`): three towers, a carriage on
+each at the height the board reports, the arm pairs, the effector, and a
+fixed round bed. The nozzle is found from the carriages
+(`src/sim/delta.ts`, as Klipper's delta kinematics), and the filament the
+board counts lays the lines. The touchscreen runs on klippy's objects as
+for the Creator 5. G28 homes to Z332, and a square at Z40 prints on the
+bed.
+
+The V400: `kiln-flsun-v400` is the V400's MKS Robin Nano V2, the same
+STM32F103VE and link, so it runs the T1's image (FLSun ships one build
+for both). Its pins come from FLSun's stock V400 printer.cfg: steppers PE3/PE2/!PE4, PE0/PB9/!PE1,
+PB5/PB4/!PB8, extruder PD6/!PD3/!PB3; endstops PA15, PA12, PC4; the
+leveling switch !PA11; hotend PC3/PC1 and bed PA0/PC0 (EPCOS 100K); the
+filament sensor PA4. The geometry is the nominal calibration
+(delta_radius 161.75, arms 345, the towers at 210, 330 and 90 degrees,
+position_endstop 417), and the probe closes with the nozzle 16 mm above
+the bed (FLSun's z_offset 16: the switch hangs below the nozzle).
+
+Its drivers are TMC2209s, each on its own single-wire UART (`uart_pin`
+PD5, PD7, PD4, PD9), which Klipper bit-bangs (`src/tmcuart.c`). The
+driver timestamps the request's edges on the emulated clock, takes the
+bit time from Klipper's sync byte (0xf5: five one-bit edges), decodes the
+8N1 frames and checks the CRC. A write sets the register and counts in
+IFCNT (Klipper reads it back to check the write); a read is answered 8
+bit times after the request (sync 0x05, master address 0xff, the
+register, the data, the CRC) by the line's level at the time the MCU
+samples it, half a bit off its bit clock. The registers are the
+TMC5160's model with the TMC2209's power-on values (TOFF 3), IOIN version
+0x21, and 8 microsteps from the MS pins until GCONF's mstep_reg_select.
+
+`py/config/v400-stage-b.cfg` is the stock V400 with FLSun's PID values.
+Natively and in lockstep (`MACHINE=kiln-flsun-v400 spike/lockstep_t1.mjs`,
+which then uses that config), klippy sets the drivers over UART (16
+microsteps, DEDGE on) with no retries, G28 homes to X0 Y0 Z417, PROBE
+reports contact at z 0.000 and -0.008, G1 E10 moves 10 mm, and DUMP_TMC
+reads version 0x21. In the page, `/?engine=emulated&printer=flsunv400`
+runs it (the same view, scaled by its geometry); G28 homes to Z417 and a
+square at Z40 prints.
+
 ### In the browser
 
 `qemu/wasm/build.sh <QEMU v11.1.4 checkout>` builds the same machine for

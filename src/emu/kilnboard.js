@@ -162,9 +162,11 @@ export class KilnBoard {
     return this._input(IN_RESET, 0, 0, 0);
   }
 
-  /** The main board's motor angles (rad), as its motor model has them */
-  motorAngles() {
-    return Array.from(new Float64Array(this.view.buffer, this.view.byteOffset + ANGLES, 3));
+  /** The main board's motor angles (rad), as its motor model has them; on
+   * the FLSun T1 board (kiln-flsun-t1), n = 4: the carriages' heights and
+   * the filament moved (mm) */
+  motorAngles(n = 3) {
+    return Array.from(new Float64Array(this.view.buffer, this.view.byteOffset + ANGLES, Math.min(n, 4)));
   }
 
   /** Where the board parked (ns of the emulated clock) */

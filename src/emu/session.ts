@@ -12,6 +12,7 @@ const QEMU_JS = '/qemu/qemu-system-arm.js';
 
 export interface SessionOptions {
   image: string;               // the main board's firmware image (URL)
+  machine?: string;            // the main board's QEMU machine (default kiln-c5-mainboard)
   boards?: { machine: string; image: string; path: string }[]; // the printer's other MCUs
   config: string;              // klippy's config, a path in the bundle
   speed: number;               // printer seconds per wall second, at most (as fast as it goes when it can't)
@@ -39,7 +40,7 @@ export async function startSession(o: SessionOptions): Promise<Session> {
   const qemuUrl = new URL(QEMU_JS, location.href);
   const factory = (await import(/* @vite-ignore */ qemuUrl.href)).default;
   // one QEMU per MCU: the main board first, then the others
-  const specs = [{ machine: 'kiln-c5-mainboard', image: o.image, path: '/dev/kiln' }, ...(o.boards ?? [])];
+  const specs = [{ machine: o.machine ?? 'kiln-c5-mainboard', image: o.image, path: '/dev/kiln' }, ...(o.boards ?? [])];
   const all: { board: KilnBoard; path: string }[] = [];
   for (const spec of specs) {
     const firmware = new Uint8Array(await (await fetch(spec.image)).arrayBuffer());

@@ -33,8 +33,18 @@ body {
   font-weight: 700;
   letter-spacing: 0.01em;
 }
-.printer-name {
+.printer-pick {
   color: var(--accent);
+  background: var(--page);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.printer-pick:hover,
+.printer-pick:focus-visible {
+  border-color: var(--accent);
 }
 .site-home {
   color: var(--ink-2);

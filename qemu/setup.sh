@@ -16,7 +16,7 @@ config KILN_C5_MAINBOARD
 K
 # the machines and what they share (an earlier setup listed one file)
 sed -i "/CONFIG_KILN_C5_MAINBOARD/d" "$Q/hw/arm/meson.build"
-sed -i "/CONFIG_OLIMEX_STM32_H405/a arm_common_ss.add(when: 'CONFIG_KILN_C5_MAINBOARD', if_true: files('kiln_c5_mainboard.c', 'kiln_n32g455.c', 'kiln_common.c'))" "$Q/hw/arm/meson.build"
+sed -i "/CONFIG_OLIMEX_STM32_H405/a arm_common_ss.add(when: 'CONFIG_KILN_C5_MAINBOARD', if_true: files('kiln_c5_mainboard.c', 'kiln_n32g455.c', 'kiln_flsun.c', 'kiln_common.c'))" "$Q/hw/arm/meson.build"
 # each patch applied leaves a stamp (a later patch can change lines an
 # earlier one added, so "does it reverse?" can't tell for every patch)
 mkdir -p "$Q/.kiln-patches"
