@@ -15,19 +15,25 @@ import './panel/panel.css';
 import { Panel, fmtSpeed } from './panel/panel';
 import { SimMoonraker } from './sim/moonraker';
 import { SimPrinter } from './sim/printer';
-import { PROFILES, PrinterProfile } from './sim/profiles';
+import { FLSUN_DELTAS, PROFILES, PrinterProfile } from './sim/profiles';
 import { calibrationCube, spiralVase } from './sim/samples';
 import { MotorLab, plannedMotion, type MotionSource } from './motor/motorlab';
 import { pointAt } from './emu/headpath.js';
 import { PrinterScene } from './view/scene';
 import type { Transport } from './sim/moonraker';
 import { EmulatedPrinter, KlippyTransport, withActiveExtruder } from './emu/emuprinter';
+import { EmulatedDelta } from './emu/emudelta';
 import { startSession, type Session } from './emu/session';
 import { klipperSupported, startKlipperSession, type KlipperSession } from './emu/klippersession';
 import { helixSupported } from './helix/helixscreen';
 import { ensureIsolated, isolationReloadPending } from './coi';
 import { isChristmas } from './xmas/season';
 import { showSleigh } from './xmas/sleigh';
+import { Cards, ICONS, consoleCard } from './cards';
+import { testsCard } from './tests';
+import { loadPeripherals, peripheralsCard, peripheralsConfig, readerSetup, vdsSetup, type PeripheralsView, hasCamera } from './peripherals';
+import * as power from './power';
+import { getLimits, setHost, hostLoadCard } from './hostload';
 
 const SPEEDS = [1, 5, 20, 100];
 
@@ -83,15 +89,37 @@ if (SITE) {
   home.textContent = 'kilnos.org';
   document.querySelector('header.top')?.prepend(home);
 }
+// ?engine=emulated&printer=flsunt1 or flsunv400: an FLSun delta on its
+// emulated board (kiln-flsun-t1, kiln-flsun-v400)
+const deltaProfile = !SITE && engineParam === 'emulated'
+  ? FLSUN_DELTAS.find((p) => p.id === params.get('printer')) : undefined;
 let profile = emulated
-  ? PROFILES.find((p) => p.id === 'creator5pro')!
+  ? (deltaProfile ?? PROFILES.find((p) => p.id === 'creator5pro')!)
   : PROFILES.find((p) => p.id === params.get('printer')) ?? PROFILES[0];
+// the printers the emulated page can boot: the Creator 5 Pro, the deltas
+const EMULATED_PROFILES = [PROFILES.find((p) => p.id === 'creator5pro')!, ...FLSUN_DELTAS];
 let speed = Number(params.get('speed')) || (emulated ? 1 : 5);
 let printer = makePrinter(profile);
 const moon = new SimMoonraker(printer);
-const emu = emulated ? new EmulatedPrinter(profile) : null;
+const emu = emulated && !deltaProfile ? new EmulatedPrinter(profile) : null;
+const delta = deltaProfile ? new EmulatedDelta(profile) : null;
 const klippy = emulated ? new KlippyTransport() : null;
 const transport: Transport = klippy ?? moon;
+// the simulation held (the Simulator Settings card): every engine's clock
+let paused = false;
+// what shows the pace (the settings' buttons), told when it changes
+const paceListeners: (() => void)[] = [];
+// The printer's power (power.ts): this page's printer, by engine
+const powerKey = `${klipperEngine ? 'klipper' : emulated ? 'emu' : 'sim'}:${profile.id}`;
+const powerOff = emulated && power.isOff(powerKey);
+// back on after a power cut: the disk as the plug left it
+const diskReady = emulated && !powerOff && !reloading ? power.takeDisk(powerKey) : Promise.resolve(undefined);
+// A real Moonraker and HelixScreen (server/) on this page's server: the
+// emulated printers' klippy serves them (self-hosted runs only). Known
+// once the server answers: until then (and without one) the page's own
+let serverMode = false;
+const serverReady: Promise<boolean> = !SITE && emulated && !klipperEngine
+  ? fetch('/moonraker/server/info').then((r) => r.ok, () => false) : Promise.resolve(false);
 let session: Session | null = null;
 let ksession: KlipperSession | null = null;
 let emuStage = '';
@@ -118,7 +146,7 @@ if (params.has('debug'))
     for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));
     return btoa(s);
   };
-scene.setPrinter(emu ? (emu as unknown as SimPrinter) : printer);
+scene.setPrinter((emu ?? delta) ? ((emu ?? delta) as unknown as SimPrinter) : printer);
 // Christmas week (?xmas=1 any day, ?xmas=0 never): snow and lights around the
 // printer, and a snowball fight on its touchscreen (below)
 const christmas = isChristmas(new Date(), params.get('xmas'));
@@ -130,8 +158,9 @@ printer.onReset = () => scene.resetPart();
 
 const screenHost = document.getElementById('screen') as HTMLElement;
 const panel = new Panel(screenHost, transport, {
-  // on Klipper, another printer is the simulated one: a new page
-  profiles: (emulated && !klipperEngine ? [profile] : PROFILES).map((p) => ({ id: p.id, name: p.name })),
+  // on Klipper, another printer is the simulated one: a new page; on the
+  // emulated boards (QEMU), the printers they boot
+  profiles: (klipperEngine ? PROFILES : emulated ? EMULATED_PROFILES : PROFILES).map((p) => ({ id: p.id, name: p.name })),
   profileId: profile.id,
   speeds: SPEEDS,
   speed,
@@ -152,20 +181,18 @@ const panel = new Panel(screenHost, transport, {
       location.search = q.toString();
       return;
     }
-    if (emulated) return;
-    profile = PROFILES.find((p) => p.id === id) ?? profile;
-    printer = makePrinter(profile);
-    printer.onReset = () => scene.resetPart();
-    moon.attach(printer);
-    scene.setPrinter(printer);
-    panel.printerChanged();
-    updateTitle();
+    // the emulated printers each boot their own board and klippy: reload
+    // the page on the new one
+    if (emulated) {
+      if (id === profile.id) return;
+      params.set('printer', id);
+      location.search = params.toString();
+      return;
+    }
+    switchProfile(id);
   },
   onSpeed(s) {
-    speed = s;
-    session?.setSpeed(s);
-    ksession?.setSpeed(s);
-    rate.reset();
+    setSpeed(s);
   },
   onFilamentColor(c) {
     scene.setFilamentColor(parseInt(c.slice(1), 16));
@@ -197,14 +224,449 @@ const recordedMotion: MotionSource = {
     return { from: points[0][0], to: points[points.length - 1][0], xy: (t) => pointAt(points, t), accel };
   },
 };
-new MotorLab(document.querySelector('.screen-col') as HTMLElement, klipperEngine ? recordedMotion : plannedMotion(() => printer));
+// The right column's cards: the screen, klippy's console, the simulator's
+// settings, the motor model
+const cards = new Cards(document.getElementById('cards') as HTMLElement,
+                        document.getElementById('cards-menu-host') as HTMLElement);
+const screenCard = cards.add('screen', 'Screen', ICONS.screen);
+screenCard.body.append(document.getElementById('device') as HTMLElement,
+                       document.querySelector('.screen-note') as HTMLElement);
+consoleCard(cards.add('console', 'Console', ICONS.console), transport);
+const settingsCard = cards.add('settings', 'Simulator Settings', ICONS.settings);
+// Kiln's motor control (the Creator 5's): not on the deltas' stepper drivers
+if (!deltaProfile) new MotorLab(cards.add('motor', 'Motor model', ICONS.motor).body, klipperEngine ? recordedMotion : plannedMotion(() => printer));
 
-const title = document.getElementById('printer-name') as HTMLElement;
+// The real HelixScreen (server/) on an emulated printer: always on the
+// printer (Moonraker on its klippy, each version's screen on Moonraker),
+// so switching what the bezel shows (the page's panel or HelixScreen, and
+// which version) never touches the printer
+const HELIX_VERSIONS = [
+  ['kiln', 'Kiln OS (1.2.0-beta.1)'],
+  ['dev', 'Dev'],
+] as const;
+type HelixVersion = (typeof HELIX_VERSIONS)[number][0];
+let screenView: 'sim' | 'helix' = 'sim';
+let helixVersion: HelixVersion = localStorage.getItem('kiln-sim.helixVersion') === 'dev' ? 'dev' : 'kiln';
+let panelSize = { w: 800, h: 480 };
+let helixFrame: HTMLIFrameElement | null = null;
+const screenNote = document.querySelector('.screen-note') as HTMLElement;
+const SIM_NOTE = screenNote.textContent ?? '';
+function showScreen(): void {
+  const helix = serverMode && screenView === 'helix';
+  panelSize = helix ? profile.screen : { w: 800, h: 480 };
+  screenHost.style.display = helix ? 'none' : '';
+  const bezel = screenHost.parentElement as HTMLElement;
+  if (helix) {
+    const src = `/helixscreen/${helixVersion}/${panelSize.w}x${panelSize.h}/`;
+    if (!helixFrame) {
+      helixFrame = document.createElement('iframe');
+      helixFrame.className = 'helix-frame';
+      helixFrame.title = 'HelixScreen';
+      bezel.appendChild(helixFrame);
+    }
+    helixFrame.width = String(panelSize.w);
+    helixFrame.height = String(panelSize.h);
+    if (helixFrame.getAttribute('src') !== src) helixFrame.src = src;
+    helixFrame.style.display = '';
+    screenNote.textContent = "The real HelixScreen, on a real Moonraker serving this printer's klippy (server/). ";
+    // the same screen on its own, in a window or on another device
+    const open = document.createElement('a');
+    open.href = src;
+    open.target = '_blank';
+    open.rel = 'noopener';
+    open.textContent = 'Open it in its own window';
+    screenNote.append(open, '.');
+  } else {
+    if (helixFrame) helixFrame.style.display = 'none';
+    screenNote.textContent = SIM_NOTE;
+  }
+  bezel.style.width = `${panelSize.w + 32}px`;
+  bezel.style.height = `${panelSize.h + 32}px`;
+  screenCard.setStatus(helix ? `HelixScreen, ${HELIX_VERSIONS.find((v) => v[0] === helixVersion)![1]}` : "The sim's screen");
+}
+const screenSeg = (() => {
+  // Sim screen | HelixScreen, in the Screen card's header
+  const seg = segment([['sim', 'Sim screen'], ['helix', 'HelixScreen']] as const,
+    () => screenView, (v) => {
+      screenView = v as 'sim' | 'helix';
+      localStorage.setItem('kiln-sim.screen', v);
+      showScreen();
+      layout();
+    }, 'Screen');
+  seg.hidden = true;
+  screenCard.tools.appendChild(seg);
+  return seg;
+})();
+
+// A choice of a few, as a row of buttons (the cards' settings)
+function segment(options: readonly (readonly [string, string])[], value: () => string, pick: (v: string) => void, label: string): HTMLElement {
+  const seg = document.createElement('span');
+  seg.className = 'card-seg';
+  seg.setAttribute('role', 'radiogroup');
+  seg.setAttribute('aria-label', label);
+  const mark = () => seg.querySelectorAll('button').forEach((b) => {
+    const on = b.dataset.v === value();
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', String(on));
+  });
+  for (const [v, text] of options) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.v = v;
+    b.textContent = text;
+    b.setAttribute('role', 'radio');
+    b.addEventListener('click', () => { pick(v); mark(); });
+    seg.appendChild(b);
+  }
+  mark();
+  paceListeners.push(mark);
+  return seg;
+}
+
+// A simulated printer: switch in place
+function switchProfile(id: string): void {
+  profile = PROFILES.find((p) => p.id === id) ?? profile;
+  printer = makePrinter(profile);
+  printer.onReset = () => scene.resetPart();
+  moon.attach(printer);
+  scene.setPrinter(printer);
+  panel.printerChanged();
+  updateTitle();
+}
+
+// Another engine, or another emulated printer: each boots its own boards
+// and klippy, so the page reloads on it. klipper: the page's default (the
+// Creator 5 Pro on Kiln OS's Klipper); sim: the simulated printer; emu: the
+// real firmware on emulated boards (QEMU; not in the kilnos.org build)
+type Engine = 'klipper' | 'sim' | 'emu';
+const engineNow: Engine = klipperEngine ? 'klipper' : emulated ? 'emu' : 'sim';
+function openPrinter(engine: Engine, id: string): void {
+  if (engine === engineNow && id === profile.id) return;
+  const q = new URLSearchParams(location.search);
+  for (const k of ['engine', 'printer', 'screen', 'motors', 'plant']) q.delete(k);
+  if (engine === 'sim') q.set('engine', 'sim');
+  if (engine === 'emu') q.set('engine', 'emulated');
+  if (engine !== 'klipper') q.set('printer', id);
+  location.search = q.toString();
+}
+
+// The printer picker in the top bar: every printer the page can show
+const picker = document.getElementById('printer-pick') as HTMLSelectElement;
+const KLIPPER_PROFILES = [PROFILES.find((p) => p.id === 'creator5pro')!];
+for (const [label, list, engine, suffix] of [
+  ['Kiln OS\'s Klipper', klipperSupported() ? KLIPPER_PROFILES : [], 'klipper', ': Kiln OS\'s Klipper'],
+  ['Simulated', PROFILES, 'sim', ''],
+  ['Emulated firmware', SITE ? [] : EMULATED_PROFILES, 'emu', ': emulated firmware'],
+] as const) {
+  if (!list.length) continue;
+  const group = document.createElement('optgroup');
+  group.label = label;
+  for (const p of list) {
+    const o = document.createElement('option');
+    o.value = `${engine}:${p.id}`;
+    o.textContent = p.name + suffix;
+    group.appendChild(o);
+  }
+  picker.appendChild(group);
+}
+picker.addEventListener('change', () => {
+  const [engine, id] = picker.value.split(':') as [Engine, string];
+  if (engine === 'sim' && engineNow === 'sim') switchProfile(id);
+  else openPrinter(engine, id);
+});
 function updateTitle(): void {
-  title.textContent = klipperEngine ? `${profile.name}: Kiln OS's Klipper`
-    : emulated ? `${profile.name}: emulated firmware` : profile.name;
+  picker.value = `${engineNow}:${profile.id}`;
 }
 updateTitle();
+
+// The simulation's pace: the speed it aims for (x real time) and pause,
+// for every engine's printer
+function applyPace(): void {
+  session?.setSpeed(speed);
+  ksession?.setSpeed(speed);
+  session?.setPaused(paused);
+  ksession?.setPaused(paused);
+  session?.setHost(chargeHost());
+  ksession?.setHost(chargeHost());
+  panel.setSpeed(speed);
+  rate.reset();
+  settingsCard.setStatus(paused ? 'paused' : `${speed}×`);
+  paceListeners.forEach((f) => f());
+}
+function setSpeed(s: number): void {
+  speed = s;
+  applyPace();
+}
+
+// The Simulator Settings card
+function settingRow(label: string, control: HTMLElement, note = ''): HTMLElement {
+  const row = document.createElement('div');
+  row.className = 'set-row';
+  const l = document.createElement('span');
+  l.className = 'set-label';
+  l.textContent = label;
+  row.append(l, control);
+  if (note) {
+    const n = document.createElement('small');
+    n.textContent = note;
+    row.appendChild(n);
+  }
+  settingsCard.body.appendChild(row);
+  return row;
+}
+// Kiln OS's own config with ?config=kiln: the deltas' PRINT_START, macros
+// and extras (staged from a Kiln OS tree with the FLSun printers, which no
+// Kiln OS release has yet: py/stage.sh), the Creator 5's tool changer;
+// else the bare hardware config
+const kilnConfig = deltaProfile
+  ? !!deltaProfile.board?.kilnConfig && params.get('config') === 'kiln'
+  : params.get('config') === 'kiln';
+// Kiln OS's build for that config: its latest release or a development
+// branch (?build=; py/stage.sh). The deltas are on no release yet
+type KilnBuild = 'release' | 'dev';
+const BUILDS_OF: Record<string, KilnBuild[]> = { creator5pro: ['release', 'dev'], flsunt1: ['dev'], flsunv400: ['dev'] };
+const DEFAULT_BUILD: Record<string, KilnBuild> = { creator5pro: 'release', flsunt1: 'dev', flsunv400: 'dev' };
+const kilnBuild: KilnBuild = (() => {
+  const want = params.get('build') as KilnBuild | null;
+  const has = BUILDS_OF[profile.id] ?? ['release'];
+  return want && has.includes(want) ? want : DEFAULT_BUILD[profile.id] ?? has[0];
+})();
+{
+  settingRow('Speed', segment(SPEEDS.map((v) => [String(v), `${v}×`] as const),
+    () => String(speed), (v) => setSpeed(Number(v)), 'Simulation speed'),
+    emulated ? "What the printer's time aims for against the wall clock (it runs as fast as it can when it can't)" : '');
+  {
+    const row = settingRow('HelixScreen', segment(HELIX_VERSIONS, () => helixVersion, (v) => {
+      helixVersion = v as HelixVersion;
+      localStorage.setItem('kiln-sim.helixVersion', v);
+      showScreen();
+      layout();
+    }, 'HelixScreen version'), 'Every version runs all the time: switching changes only what the screen shows');
+    row.hidden = true;
+    // the server answered: its screen, and the choices for it
+    void serverReady.then((on) => {
+      if (!on || powerOff) return;
+      serverMode = true;
+      row.hidden = false;
+      screenSeg.hidden = false;
+      screenView = localStorage.getItem('kiln-sim.screen') === 'sim' ? 'sim' : 'helix';
+      paceListeners.forEach((f) => f());
+      showScreen();
+      layout();
+      void hostLimits();
+      // the screens keep the owner's time zone (this server's is UTC)
+      void fetch('/kiln-limits/timezone', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+      }).catch(() => undefined);
+    });
+  }
+  if (emulated && !klipperEngine && (!deltaProfile || deltaProfile.board?.kilnConfig)) {
+    settingRow('Printer config', segment([['kiln', 'Kiln OS'], ['stock', 'Bare hardware']] as const,
+      () => (kilnConfig ? 'kiln' : 'stock'), (v) => {
+        if ((v === 'kiln') === kilnConfig) return;
+        const state = String((klippy as KlippyTransport).statusOf('print_stats')?.state ?? '');
+        if ((state === 'printing' || state === 'paused')
+            && !confirm('A print is running. Changing the config restarts the printer and ends it. Change it?')) return;
+        if (v === 'kiln') params.set('config', 'kiln'); else params.delete('config');
+        location.search = params.toString();
+      }, 'Printer config'), "Kiln OS's own config (PRINT_START, macros, extras) or the bare hardware one. Changing it restarts the printer");
+  }
+  if (emulated && !klipperEngine && kilnConfig) {
+    // Kiln OS's release or a development branch (py/stage.sh: builds.json)
+    const row = settingRow('Kiln OS build', segment([['release', 'Release'], ['dev', 'Dev']] as const,
+      () => kilnBuild, (v) => {
+        if (v === kilnBuild || !(BUILDS_OF[profile.id] ?? []).includes(v as KilnBuild)) return;
+        const state = String((klippy as KlippyTransport).statusOf('print_stats')?.state ?? '');
+        if ((state === 'printing' || state === 'paused')
+            && !confirm('A print is running. Changing the build restarts the printer and ends it. Change it?')) return;
+        if (v === DEFAULT_BUILD[profile.id]) params.delete('build'); else params.set('build', v);
+        location.search = params.toString();
+      }, 'Kiln OS build'), '');
+    const note = row.querySelector('small') ?? row.appendChild(document.createElement('small'));
+    const seg = row.querySelector('.card-seg') as HTMLElement;
+    void fetch(`${import.meta.env.BASE_URL}klippy/builds.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+      .then((b: Record<string, { name: string; commit: string }> | null) => {
+        for (const btn of seg.querySelectorAll<HTMLButtonElement>('button')) {
+          const v = btn.dataset.v as KilnBuild;
+          const ok = (BUILDS_OF[profile.id] ?? []).includes(v);
+          btn.disabled = !ok;
+          if (b?.[v]) btn.textContent = `${v === 'dev' ? 'Dev' : 'Release'} (${b[v].name})`;
+          btn.title = ok ? (b?.[v]?.commit ? `Kiln OS ${b[v].name}, ${b[v].commit}` : '')
+            : `No Kiln OS release has the ${profile.name} yet`;
+        }
+        const name = (v: KilnBuild) => b?.[v]?.name ?? v;
+        note.textContent = (BUILDS_OF[profile.id] ?? []).includes('release')
+          ? `Kiln OS's latest release (${name('release')}) or the development branch (${name('dev')}): its config and extras. Changing it restarts the printer`
+          : `No Kiln OS release has the ${profile.name} yet: the development branch (${name('dev')}). Release comes with the first one that does`;
+      });
+  }
+  settingsCard.setStatus(`${speed}×`);
+}
+
+// The version in the top bar: the page's, and the build's commit
+{
+  const v = document.getElementById('sim-version') as HTMLElement;
+  v.textContent = `v${__SIM_VERSION__}`;
+  v.title = `Kiln printer simulator ${__SIM_VERSION__}, ${__SIM_COMMIT__}`;
+}
+
+// The printer's host on server/'s containers (server/limits.py): its CPU
+// and memory limits on Moonraker and HelixScreen, as slow and as small as
+// on the printer, so what strains the printer strains them here; and the
+// Host load card. Live: nothing restarts
+const HOST_NAMES: Record<string, string> = { t1: 'T1 host', v400: 'V400 host' };
+// The printer's host (the Simulator Settings card), on or off for the
+// printer on the page (the hosts measured: the T1's and the V400's): on,
+// klippy's work is charged to the printer's clock at that host's speed
+// (kiln_lockstep.py), and with server/ Moonraker's and HelixScreen's CPU
+// and memory are limited to it (server/limits.py). Off: this machine's
+// speed, no limits. Kept per printer
+const ownHost: string | null = ({ flsunt1: 't1', flsunv400: 'v400' } as Record<string, string>)[profile.id] ?? null;
+const hostKey = `kiln-sim.host.${profile.id}`;
+let printerHost = ownHost && localStorage.getItem(hostKey) === 'on' ? ownHost : 'off';
+let limitsOn = false;
+let klippyLoad: { here: number; host: number; at: number } | null = null;
+const chargeHost = () => (printerHost === 'off' ? null : printerHost);
+function pickHost(v: string): void {
+  printerHost = v === 'on' && ownHost ? ownHost : 'off';
+  localStorage.setItem(hostKey, printerHost === 'off' ? 'off' : 'on');
+  session?.setHost(chargeHost());
+  ksession?.setHost(chargeHost());
+  if (limitsOn) setHost(printerHost).catch((e) => panel.notify(`Couldn't limit the containers: ${e}`));
+  paceListeners.forEach((f) => f());
+}
+const loadCard = emulated ? cards.add('hostload', 'Host load', ICONS.load) : null;
+// The Tests card (tests.ts): tests in this page, so the 3D view, the
+// console and HelixScreen show them; on server/'s Moonraker
+if (emulated && !klipperEngine) {
+  const testCard = cards.add('tests', 'Tests', ICONS.tests);
+  const page = { printer: powerKey, powerOff, kilnConfig, cut: pullThePlug, plugIn: plugBackIn };
+  if (powerOff) testsCard(testCard, page);
+  else void serverReady.then((on) => {
+    if (on) testsCard(testCard, page);
+    else testCard.body.textContent = 'The tests print through server/\'s Moonraker (server/README.md): it isn\'t running.';
+  });
+}
+if (loadCard) {
+  hostLoadCard(loadCard, {
+    klippy: () => (klippyLoad && performance.now() - klippyLoad.at < 5000 ? klippyLoad : null),
+    containers: () => limitsOn,
+    helixContainer: () => `kiln-sim-helix-${helixVersion}-${profile.screen.w}x${profile.screen.h}`,
+    hostName: () => HOST_NAMES[printerHost] ?? 'Off',
+    charged: () => printerHost !== 'off',
+    // the printer's host, on or off: the card's header (live: nothing restarts)
+    host: ownHost ? {
+      name: HOST_NAMES[ownHost],
+      on: () => printerHost !== 'off',
+      set: (on) => pickHost(on ? 'on' : 'off'),
+    } : null,
+  });
+}
+async function hostLimits(): Promise<void> {
+  const lim = await getLimits();
+  if (!lim) return;
+  limitsOn = true;
+  // the page's host, on the containers too
+  if (lim.host !== printerHost) setHost(printerHost).catch((e) => panel.notify(`Couldn't limit the containers: ${e}`));
+}
+
+// The pause button (top bar, by the power button): holds the whole printer
+// still (on an emulated printer the boards wait on klippy, so the firmware,
+// klippy and its clock all stop)
+{
+  const btn = document.getElementById('sim-pause') as HTMLButtonElement;
+  const PAUSE = '<path d="M9 5v14M15 5v14"/>';
+  const PLAY = '<path d="M8 5l11 7-11 7z"/>';
+  const mark = () => {
+    btn.querySelector('svg')!.innerHTML = paused ? PLAY : PAUSE;
+    btn.classList.toggle('on', paused);
+    btn.setAttribute('aria-pressed', String(paused));
+    btn.title = paused ? 'Resume the simulation' : 'Pause the simulation: the whole printer holds still';
+  };
+  btn.hidden = powerOff;
+  btn.addEventListener('click', () => { paused = !paused; applyPace(); });
+  paceListeners.push(mark);
+  mark();
+}
+
+// The power button's actions (also the Tests card's): the plug pulled
+// (the printer stopped dead, its disk kept, the page reloads unplugged) and
+// plugged back in (the page reloads, the printer boots on that disk)
+async function pullThePlug(): Promise<void> {
+  const s = session ?? ksession;
+  if (!s) throw new Error('the printer is still starting: nothing to unplug yet');
+  (document.getElementById('power') as HTMLButtonElement).disabled = true;
+  const files = await s.powerOff();
+  await power.pullPlug(powerKey, files);
+  // with server/, its host goes down too: Moonraker and the screens
+  if (serverMode) await hostPower(false);
+  location.reload();
+}
+async function plugBackIn(): Promise<void> {
+  power.plugIn(powerKey);
+  // the host back up first (HelixScreen boots), so the page finds it
+  if (await hostPower(true)) {
+    for (let i = 0; i < 60; i++) {
+      try { if ((await fetch('/moonraker/server/info', { cache: 'no-store' })).ok) break; } catch { /* still starting */ }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  location.reload();
+}
+// server/'s containers on or off (limits.py: /power); false without it
+async function hostPower(on: boolean): Promise<boolean> {
+  if (SITE || !emulated || klipperEngine) return false;
+  try {
+    return (await fetch('/kiln-limits/power', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }),
+    })).ok;
+  } catch {
+    return false;
+  }
+}
+
+// The power button (power.ts): pull the plug on the printer, the
+// firmware and klippy stopped dead mid-move, its disk as it was; plug it
+// back in and it boots on that disk (Kiln's power-loss recovery)
+{
+  const btn = document.getElementById('power') as HTMLButtonElement;
+  btn.hidden = !emulated;
+  const mark = (on: boolean) => {
+    btn.classList.toggle('off', !on);
+    btn.setAttribute('aria-pressed', String(on));
+    btn.title = on ? 'Power: pull the plug (a power cut: no shutdown; the files on its disk stay)' : 'Power: plug the printer back in';
+  };
+  mark(!powerOff);
+  btn.addEventListener('click', async () => {
+    if (powerOff) {
+      btn.disabled = true;
+      void plugBackIn();
+      return;
+    }
+    if (!(session ?? ksession)) { panel.notify('The printer is still starting: nothing to unplug yet.'); return; }
+    if (!confirm('Pull the plug? The printer stops dead, as in a power cut. The files on its disk stay for when it comes back on.')) return;
+    await pullThePlug();
+  });
+  if (powerOff) {
+    // no printer: a dark screen, and the way back on
+    emuStage = 'no power';
+    const bezel = screenHost.parentElement as HTMLElement;
+    bezel.classList.add('unpowered');
+    scene.setPowered(false);
+    const on = document.createElement('button');
+    on.type = 'button';
+    on.className = 'power-on';
+    on.textContent = 'Plug it back in';
+    on.addEventListener('click', () => btn.click());
+    const since = power.offSince(powerKey);
+    const note = document.createElement('p');
+    note.className = 'power-note';
+    note.textContent = `Unplugged${since ? ` at ${new Date(since).toLocaleTimeString()}` : ''}. Its disk is kept for when it comes back on.`;
+    bezel.append(note, on);
+    screenCard.setStatus('no power');
+  }
+}
 
 // The speed the printer actually runs at: printer time over wall time in
 // the last 3 s (the selector's speed is what it aims for)
@@ -226,6 +688,8 @@ const rate = (() => {
 })();
 let actual: number | null = null;
 function speedText(): string {
+  if (powerOff) return 'no power';
+  if (paused) return 'paused';
   if (actual === null) return `aiming for ${speed}×`;
   return actual < speed * 0.9 ? `${fmtSpeed(actual)} (of ${speed}×)` : `${fmtSpeed(actual)} real time`;
 }
@@ -234,9 +698,11 @@ function speedText(): string {
 const readout = document.getElementById('readout') as HTMLElement;
 function updateReadout(): void {
   // (not while the engine starts: its clock isn't running yet)
-  actual = emu && emuStage ? (rate.reset(), null) : rate.sample(performance.now(), emu ? emu.time : printer.time);
+  const dev = emu ?? delta;
+  actual = (dev && emuStage) || paused ? (rate.reset(), null) : rate.sample(performance.now(), dev ? dev.time : printer.time);
   panel.speedNow(actual, speed);
   if (emu) return updateEmuReadout(emu);
+  if (delta) return updateDeltaReadout(delta);
   const vel = printer.liveVelocity();
   const v = vel.v;
   const vx = v * vel.dir[0];
@@ -268,6 +734,23 @@ function updateEmuReadout(e: EmulatedPrinter): void {
     <div><span>Motor B</span><b>${turns[1].toFixed(3)} rev</b></div>
     <div><span>Motor Z</span><b>${turns[2].toFixed(3)} rev</b></div>
     <div><span>Printer time</span><b>${e.time.toFixed(1)} s</b><small>${speedText()}</small></div>`;
+}
+
+// The emulated delta's readout: the carriages and the nozzle where the
+// emulated board's steps put them, the printer's clock
+function updateDeltaReadout(d: EmulatedDelta): void {
+  const st = (klippy as KlippyTransport).statusOf('webhooks');
+  const state = emuStage || String(st?.state ?? 'starting');
+  const p = d.livePosition();
+  const [a, b, c] = d.carriages;
+  readout.innerHTML = `
+    <div><span>Firmware</span><b>1 MCU</b><small>${state}</small></div>
+    <div><span>Carriage A</span><b>${a.toFixed(1)} mm</b></div>
+    <div><span>Carriage B</span><b>${b.toFixed(1)} mm</b></div>
+    <div><span>Carriage C</span><b>${c.toFixed(1)} mm</b></div>
+    <div><span>Nozzle Z</span><b>${p[2].toFixed(2)} mm</b><small>X ${p[0].toFixed(1)} Y ${p[1].toFixed(1)}</small></div>
+    <div><span>Filament</span><b>${d.filament.toFixed(1)} mm</b></div>
+    <div><span>Printer time</span><b>${d.time.toFixed(1)} s</b><small>${speedText()}</small></div>`;
 }
 
 // Drop G-code anywhere on the page. dragleave also fires when the pointer
@@ -309,11 +792,13 @@ function layout(): void {
   const r = canvas.parentElement!.getBoundingClientRect();
   scene.resize(Math.max(1, r.width), Math.max(1, r.height));
   const col = device.parentElement!;
-  const scale = Math.min(1, (col.clientWidth - 32) / 832);
+  const scale = Math.min(1, (col.clientWidth - 32) / (panelSize.w + 32));
   device.style.setProperty('--scale', String(scale));
-  device.style.height = `${(480 + 32) * scale}px`;
+  device.style.width = `${(panelSize.w + 32) * scale}px`;
+  device.style.height = `${(panelSize.h + 32) * scale}px`;
 }
 new ResizeObserver(layout).observe(stage);
+showScreen();
 layout();
 
 // One clock: the printer, the transport, the view
@@ -322,7 +807,8 @@ let publishAt = 0;
 function frame(now: number): void {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
-  let simDt = emu ? 0 : dt * speed;
+  let simDt = emu || delta || paused ? 0 : dt * speed;
+  if (delta && session) delta.poll(session.board);
   if (emu && session) {
     emu.ingest(session.board.readEvents());
     // the toolhead board's events come from the world (onWorld below)
@@ -344,46 +830,155 @@ function frame(now: number): void {
 requestAnimationFrame(frame);
 
 // for the console and tests
-Object.assign(window as unknown as Record<string, unknown>, { sim: { get printer() { return printer; }, moon, scene, panel, emu, klippy } });
+Object.assign(window as unknown as Record<string, unknown>, { sim: { get printer() { return printer; }, moon, scene, panel, emu, delta, klippy } });
+
+// The Peripherals card: the hardware plugged into the printer's host. On
+// the emulated deltas, and on the emulated Creator 5 with Kiln OS's config
+const periph = (delta && deltaProfile?.board) || (!delta && emulated && !klipperEngine && kilnConfig)
+  ? loadPeripherals(profile.id) : null;
+let periphView: PeripheralsView | null = null;
+if (periph) {
+  periphView = peripheralsCard(cards.add('peripherals', 'Peripherals', ICONS.peripherals), periph, {
+    printer: profile.id,
+    kilnConfig,
+    canRestart: () => {
+      const state = String((klippy as KlippyTransport).statusOf('print_stats')?.state ?? '');
+      return !(state === 'printing' || state === 'paused')
+        || confirm('A print is running. This restarts the printer and ends it. Go on?');
+    },
+    plug: (on) => session?.plugReader(on),
+    setTag: (tag) => session?.setTag(tag),
+    setWeight: (grams) => session?.setWeight(grams),
+    setCamera: (on) => { session?.setCamera(on); cameraFeed(on); },
+    plugVds: (on) => session?.plugVds(on),
+    setVdsFault: (chamber, fault) => session?.setVdsFault(chamber, fault),
+    setVdsRoom: (rh) => session?.setVdsRoom(rh),
+    setVdsRate: (rate) => session?.setVdsRate(rate),
+    server: serverReady,
+  });
+  void serverReady.then((on) => { if (on && !powerOff && hasCamera(profile.id)) cameraFeed(periph.camera); });
+}
+
+// The USB camera's picture: the chamber from the 3D view, 640x480 JPEG
+// frames to server/'s camera (camera.py: ustreamer's /webcam/ in
+// Moonraker's network), at 5 a second while it is plugged in
+let cameraTimer = 0;
+let cameraGen = 0; // a frame in flight from an older feed starts no timer
+function cameraFeed(on: boolean): void {
+  void fetch('/kiln-camera/plug', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ on }) }).catch(() => undefined);
+  clearTimeout(cameraTimer);
+  const gen = ++cameraGen;
+  if (!on) return;
+  const W = 640, H = 480;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  // 5 frames a second while someone watches (camera.py's answer), else
+  // one every 5 s: the chamber's render is the page's dearest work after
+  // the boards
+  let watched = true;
+  const next = () => { if (gen === cameraGen) cameraTimer = window.setTimeout(shoot, watched ? 200 : 5000); };
+  const shoot = () => {
+    if (document.hidden) return next();
+    ctx.putImageData(new ImageData(scene.chamberFrame(W, H), W, H), 0, 0);
+    canvas.toBlob((jpeg) => {
+      if (!jpeg) return next();
+      fetch('/kiln-camera/frame', { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: jpeg })
+        // 200: camera.py says; 204: an older camera.py (no word: watched);
+        // anything else, or no answer, means no camera server (it goes
+        // when Moonraker's container restarts): no one can be watching,
+        // so the slow rate until it answers again
+        .then(async (r) => { watched = r.status === 204 || (r.status === 200 && (await r.json()).watched !== false); })
+        .catch(() => { watched = false; }).finally(next);
+    }, 'image/jpeg', 0.75);
+  };
+  shoot();
+}
+
+// An emulated FLSun delta: its one board and klippy
+if (delta && klippy && deltaProfile?.board && !powerOff) {
+  const board = deltaProfile.board;
+  void (async () => {
+    const [disk, bridge] = await Promise.all([diskReady, serverReady]);
+    startSession({
+      ...board,
+      // Kiln OS's own config (its PRINT_START and macros) with ?config=kiln
+      config: kilnConfig && board.kilnConfig ? board.kilnConfig : board.config,
+      speed,
+      disk,
+      bridge, // a real Moonraker and HelixScreen on this klippy (server/)
+      printerName: `${deltaProfile.name} (sim)`,
+      peripherals: periph ? {
+        cfg: peripheralsConfig(periph, profile.id, kilnConfig),
+        reader: readerSetup(periph),
+        camera: periph.camera,
+        vds: vdsSetup(periph, profile.id),
+      } : undefined,
+      onVds: (v) => periphView?.vds(v),
+      onStage: (s) => { emuStage = s; if (s) klippy.console(s, 'response'); },
+      onKlippyLoad: (here, host) => { klippyLoad = { here, host, at: performance.now() }; },
+      onLog: (s) => console.log('[klippy]', s),
+      onResponse: (s) => klippy.console(s, s.startsWith('!!') ? 'error' : 'response'),
+      onStatus: (st) => { emuStage = ''; klippy.push(st); delta.applyStatus(st); },
+      onExit: (r) => { emuStage = `klippy exited (${String(r)})`; },
+    }).then((s) => {
+      session = s;
+      applyPace();
+      klippy.time = s.time;
+      klippy.connect(s.gcode, s.addFile);
+    }, (e) => { emuStage = `could not start: ${e}`; });
+  })();
+}
 
 // What the touchscreen shows besides the sim's own panel, once it may
 let printerScreen: () => void = () => {};
+// (klippy starts after the disk is ready, so its screen may be set after
+// it was asked for: then it shows as soon as it is)
+let printerScreenDue = false;
+const showPrinterScreen = () => { printerScreenDue = true; printerScreen(); };
 // Kiln OS's Klipper: the boards, klippy and the printer in a worker
-if (klipperEngine && emu && klippy && !reloading) {
-  const log = (s: string) => console.log('[klippy]', s);
-  ksession = startKlipperSession({
-    pyodide: new URL(`${import.meta.env.BASE_URL}pyodide/`, location.href).href,
-    speed,
-    motors: motorsMode,
-    plantModel: params.get('plant') === 'model',
-    // (the stage stays up until klippy's first status: its start-up, the
-    // boards parked meanwhile, isn't the printer's speed)
-    onStage: (s) => { if (s) { emuStage = s; klippy.console(s, 'response'); } },
-    onLog: log,
-    onResponse: (s) => klippy.console(s, s.startsWith('!!') ? 'error' : 'response'),
-    onStatus: (st) => { emuStage = ''; const s = withActiveExtruder(st); klippy.push(s); emu.applyStatus(s); },
-    onExit: (r) => { emuStage = `klippy exited (${String(r)})`; },
-    onWorld: (w) => {
-      emu.angles = w.angles;
-      emu.ingestPath(w.path);
-      emu.setWorld(w.time, w.position);
-      emu.ingestEboard(w.events);
-      emu.activeTool = w.tool;
-      for (const l of w.log) klippy.console(`world: ${l}`, 'response');
-    },
-  });
-  const cx = (Math.max(0, profile.min[0]) + profile.max[0]) / 2;
-  const cy = (Math.max(0, profile.min[1]) + profile.max[1]) / 2;
-  let printTime = 0;
-  klippy.time = () => (printTime = Math.max(printTime, emu.time));
-  klippy.connect(ksession.gcode, ksession.addFile);
-  if (screenParam === 'helix') {
-    const s = ksession;
-    printerScreen = () => void showHelix(s);
-  }
-  for (const [name, text] of [['quick_cube_10mm.gcode', calibrationCube(cx, cy, 10, 3)],
-                              ['calibration_cube_20mm.gcode', calibrationCube(cx, cy, 20, 20)]] as const)
-    void klippy.call('server.files.upload', { filename: name, text });
+if (klipperEngine && emu && klippy && !reloading && !powerOff) {
+  void (async () => {
+    const disk = await diskReady;
+    const log = (s: string) => console.log('[klippy]', s);
+    ksession = startKlipperSession({
+      pyodide: new URL(`${import.meta.env.BASE_URL}pyodide/`, location.href).href,
+      speed,
+      disk,
+      motors: motorsMode,
+      plantModel: params.get('plant') === 'model',
+      // (the stage stays up until klippy's first status: its start-up, the
+      // boards parked meanwhile, isn't the printer's speed)
+      onStage: (s) => { if (s) { emuStage = s; klippy.console(s, 'response'); } },
+      onKlippyLoad: (here, host) => { klippyLoad = { here, host, at: performance.now() }; },
+      onLog: log,
+      onResponse: (s) => klippy.console(s, s.startsWith('!!') ? 'error' : 'response'),
+      onStatus: (st) => { emuStage = ''; const s = withActiveExtruder(st); klippy.push(s); emu.applyStatus(s); },
+      onExit: (r) => { emuStage = `klippy exited (${String(r)})`; },
+      onWorld: (w) => {
+        emu.angles = w.angles;
+        emu.ingestPath(w.path);
+        emu.setWorld(w.time, w.position);
+        emu.ingestEboard(w.events);
+        emu.activeTool = w.tool;
+        for (const l of w.log) klippy.console(`world: ${l}`, 'response');
+      },
+    });
+    const cx = (Math.max(0, profile.min[0]) + profile.max[0]) / 2;
+    const cy = (Math.max(0, profile.min[1]) + profile.max[1]) / 2;
+    let printTime = 0;
+    klippy.time = () => (printTime = Math.max(printTime, emu.time));
+    klippy.connect(ksession.gcode, ksession.addFile);
+    if (screenParam === 'helix') {
+      const s = ksession;
+      printerScreen = () => void showHelix(s);
+      if (printerScreenDue) printerScreen();
+    }
+    for (const [name, text] of [['quick_cube_10mm.gcode', calibrationCube(cx, cy, 10, 3)],
+                                ['calibration_cube_20mm.gcode', calibrationCube(cx, cy, 20, 20)]] as const)
+      void klippy.call('server.files.upload', { filename: name, text });
+  })();
 } else if (wantKlipper) {
   // no JSPI here: the simulated printer, and why
   panel.notify("This browser can't run Kiln OS's Klipper and HelixScreen (they need WebAssembly JSPI: Chrome 137 or later, Edge). Showing the simulated printer.");
@@ -398,10 +993,10 @@ if (christmas && !params.has('screen') && !reloading) {
     note: document.querySelector('.screen-note'),
     onEnd: (failed) => {
       if (failed) panel.notify("The Christmas game didn't start. Here is the printer's screen.");
-      printerScreen();
+      showPrinterScreen();
     },
   });
-} else printerScreen();
+} else showPrinterScreen();
 
 // Kiln's HelixScreen on the touchscreen (the default with the Klipper
 // engine; ?screen=sim leaves it out): its canvas takes the bezel; the sim's own panel (speed, printer)
@@ -456,32 +1051,42 @@ async function showHelix(session: KlipperSession) {
 }
 
 // The emulated printer: boot the board and klippy
-if (emulated && !klipperEngine && emu && klippy) {
-  const log = (s: string) => console.log('[klippy]', s);
-  startSession({
-    image: '/fw/mainboard-stageb.bin',
-    boards: [
-      { machine: 'kiln-c5-heaterboard', image: '/fw/heaterboard.bin', path: '/dev/kiln-heater' },
-      { machine: 'kiln-c5-eboard', image: '/fw/eboard.bin', path: '/dev/kiln-eboard' },
-    ],
-    // ?config=kiln: Kiln OS's own Creator 5 config, the tool changer on
-    // (home with G28 X Y; Z can't home without a probe on Kiln's firmware)
-    config: params.get('config') === 'kiln' ? '/config/c5-kiln-toolchange-live.cfg' : '/config/c5-stage-b.cfg',
-    speed,
-    onStage: (s) => { emuStage = s; if (s) klippy.console(s, 'response'); },
-    onLog: log,
-    onResponse: (s) => klippy.console(s, s.startsWith('!!') ? 'error' : 'response'),
-    onStatus: (st) => { emuStage = ''; klippy.push(st); emu.applyStatus(st); },
-    onExit: (r) => { emuStage = `klippy exited (${String(r)})`; },
-    onWorld: (w) => {
-      emu.ingestEboard(w.events);
-      emu.activeTool = w.tool;
-      for (const l of w.log) klippy.console(`world: ${l}`, 'response');
-    },
-  }).then((s) => {
-    session = s;
-    s.setSpeed(speed); // a speed picked while the boards booted
-    klippy.time = s.time;
-    klippy.connect(s.gcode, s.addFile);
-  }, (e) => { emuStage = `could not start: ${e}`; });
+if (emulated && !klipperEngine && emu && klippy && !powerOff) {
+  void (async () => {
+    const [disk, bridge] = await Promise.all([diskReady, serverReady]);
+    const log = (s: string) => console.log('[klippy]', s);
+    startSession({
+      image: '/fw/mainboard-stageb.bin',
+      boards: [
+        { machine: 'kiln-c5-heaterboard', image: '/fw/heaterboard.bin', path: '/dev/kiln-heater' },
+        { machine: 'kiln-c5-eboard', image: '/fw/eboard.bin', path: '/dev/kiln-eboard' },
+      ],
+      // ?config=kiln: Kiln OS's own Creator 5 config, the tool changer on
+      // (home with G28 X Y; Z can't home without a probe on Kiln's firmware)
+      config: kilnConfig ? `/config/${kilnBuild === 'dev' ? 'dev/' : ''}c5-kiln-toolchange-live.cfg` : '/config/c5-stage-b.cfg',
+      speed,
+      disk,
+      bridge,
+      printerName: `${profile.name} (sim)`,
+      peripherals: periph ? { cfg: peripheralsConfig(periph, profile.id, kilnConfig), reader: readerSetup(periph),
+                              vds: vdsSetup(periph, profile.id) } : undefined,
+      onVds: (v) => periphView?.vds(v),
+      onStage: (s) => { emuStage = s; if (s) klippy.console(s, 'response'); },
+      onKlippyLoad: (here, host) => { klippyLoad = { here, host, at: performance.now() }; },
+      onLog: log,
+      onResponse: (s) => klippy.console(s, s.startsWith('!!') ? 'error' : 'response'),
+      onStatus: (st) => { emuStage = ''; klippy.push(st); emu.applyStatus(st); },
+      onExit: (r) => { emuStage = `klippy exited (${String(r)})`; },
+      onWorld: (w) => {
+        emu.ingestEboard(w.events);
+        emu.activeTool = w.tool;
+        for (const l of w.log) klippy.console(`world: ${l}`, 'response');
+      },
+    }).then((s) => {
+      session = s;
+      applyPace(); // a speed picked (or a pause) while the boards booted
+      klippy.time = s.time;
+      klippy.connect(s.gcode, s.addFile);
+    }, (e) => { emuStage = `could not start: ${e}`; });
+  })();
 }

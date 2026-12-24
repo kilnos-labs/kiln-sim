@@ -72,6 +72,63 @@ never.
 - The readout over the 3D view shows the CoreXY motors' turn and step
   rates and, on the Creator 5, the belt speed against Kiln's open-loop
   speed cap.
+- The right column is cards (`src/cards.ts`; the top bar's **Cards**
+  menu shows, hides and folds them): the screen, klippy's **Console**,
+  **Simulator Settings** (speed, pause, and on an emulated printer its
+  config, its **Kiln OS build** (Release, Kiln's latest release tag, or Dev, a development branch: `py/stage.sh`, `public/klippy/builds.json`; the T1 and V400 are on Dev only until a release has them) and, with `server/`, the HelixScreen version), the motor model. Drag a card by the grip at its header's left (or press Up/Down on the grip) to change the order; the page remembers it.
+  The **Tests** card (emulated printers, with `server/`) runs tests in the
+  page itself, so the 3D view, the console and HelixScreen show them: a
+  test square, and a power cut in the 3rd layer then RESUME_INTERRUPTED
+  (it carries on across the reloads). `?test=print` or
+  `?test=power-resume` starts one.
+  The **Peripherals** card plugs hardware into the printer's host (the
+  emulated deltas, and the emulated Creator 5 on Kiln OS's config):
+  - a card reader (`src/emu/pn532.js`): a PN532 on a USB-serial adapter
+    (`/dev/ttyUSB0`), or a LaneTag Bridge, a PN532 and an HX711 scale on
+    USB (`/dev/ttyACM0`), with a spool tag to lay on it (OpenSpool, or a
+    blank NTAG215) and the weight on the scale;
+  - a Flashforge VDS filament dryer (`src/emu/vds.js`): two chambers, their
+    faults and the room's humidity. In the Creator 5's socket
+    (`/dev/ttyS3`), elsewhere on a USB to RS-485 adapter (`/dev/ttyUSB0`,
+    or `/dev/ttyUSB1` after a PN532);
+  - a USB camera (the deltas, with `server/`): the chamber from the 3D
+    view, served as Kiln serves a camera (`server/camera.py`) and listed in
+    Moonraker's webcams, so HelixScreen and slicers show it;
+  - the deltas' level switch, plugged in or not (Kiln OS's config).
+
+  Adding a reader or a dryer restarts the printer; plugging it in and out,
+  tags, weights and faults are live. They are the hardware only: no Klipper
+  add-on that reads them is part of the simulator. Add-ons go on top, as on
+  a printer: `KILN_SIM_ADDONS=<folder>[:<folder>...] py/stage.sh` lays each
+  folder over the printer's files: its modules in `klippy/extras/`, a Python
+  package of its own in `home/pyodide/`, and its config as
+  `config/kiln-sim-<name>.cfg`.
+  Their threads, clock and serial ports are the simulator's
+  (`py/kiln_shims.py`).
+  Pause holds the whole printer: the boards wait on klippy, so firmware,
+  klippy and the printer's clock all stop.
+- **Printer host** (the **Host load** card's header: T1 host or V400 host,
+  for the printer on the page, on or off) charges
+  klippy's own work to the printer's clock at that host's speed. In
+  lockstep the board waits while klippy works, as if the host were
+  infinitely fast; with a host chosen, the wall time klippy works between
+  pauses, times how much slower that host runs Python than this tab
+  (measured once in the tab against the printers' numbers:
+  `py/kiln_lockstep.py`, `server/README.md`), passes on the printer's
+  clock before klippy's commands go out. A host too slow for what klippy
+  runs is late with them, as on the printer ("Timer too close"). The
+  **Host load** card shows klippy's work per printer second as a share of
+  one of the host's cores (idle on the T1: about 7%, as measured on the
+  printer), and with `server/` Moonraker's and HelixScreen's load under
+  the same host's limits.
+- The top bar shows the page's version and build commit, and on the
+  Klipper and emulated printers a power button: it pulls the plug. The
+  printer stops dead mid-move with no shutdown, and what its disk held
+  (`~/printer_data`, the G-code files: `src/emu/disk.ts`) is kept in the
+  browser (`src/power.ts`) until it is plugged back in, when it boots on
+  that disk. Off stays off across a reload. On the FLSun deltas Kiln's
+  power-loss recovery then offers the interrupted print
+  (`RESUME_INTERRUPTED`), as on the printer.
 
 ## The motor model
 
@@ -200,6 +257,139 @@ one core, or about 25x real time free-running.
 `qemu/patches/0003-icount-notify-only-AioContexts-with-a-timer-due.patch`
 stops QEMU waking its main loop on every timer deadline under icount
 (the vCPU thread runs those timers itself).
+
+### The FLSun T1 and V400 mainboards
+
+`qemu/hw/arm/kiln_flsun.c` has two machines with the same chip and image,
+one board table each: `kiln-flsun-t1` (below) and `kiln-flsun-v400`
+(after the T1). `kiln-flsun-t1` is the FLSun T1 / T1 Pro
+mainboard: one STM32F103VE (Cortex-M3, 72 MHz), built on the Creator 5's
+N32G455 machine. Its link is USART3 (PB11/PB10, 250000 baud), and its
+application sits at 0x08007000, after the MKS boot loader, which isn't
+emulated. Also modeled: GPIO A-G in the STM32F1 layout, ADC1 and ADC2 in
+the STM32F1 layout (calibration done at once, the chip's temperature
+sensor on channel 16), the independent watchdog and the DWT cycle
+counter. The hotend (heater PA5, thermistor PA4 with a 510 Ohm pullup)
+and the bed (heater PA2, thermistor PA1) are thermal models, not yet
+fitted to a real T1. The tower endstops (PD4, PD14, PE10) and the probe
+(PA3) read open, and the filament sensor (PE7) reads "present". Pins come
+from FLSun's stock printer.cfg.
+
+The image is the `klipper.bin` that Kiln OS flashes
+(`stm32f103xe`, 8 MHz crystal, USART3, 28 KiB boot loader).
+`qemu/flsun_t1_image.sh` puts it in a flash image:
+
+```sh
+make OUT=<out>/ menuconfig   # in a Klipper tree: STM32F103, 28KiB bootloader, 8 MHz crystal, USART3 PB11/PB10, 250000 baud
+make OUT=<out>/
+qemu/flsun_t1_image.sh <out>/klipper.bin t1-flash.bin
+KILN_VCLOCK=/tmp/t1.vclock ICOUNT=shift=0,align=off,sleep=on qemu/run_flsun_t1.sh t1-flash.bin
+```
+
+`py/config/t1-stage-a.cfg` is the first config (no motion): with
+klippy on the emulated clock (`KILN_VCLOCK`), the board configures, the
+hotend reaches 200 C and holds it, the bed heats, and `mcu_temp` reads
+35 C. Images built from mainline Klipper and from Kiln's
+Klipper tree both run.
+
+The TMC5160s: each axis's driver sits on its own software SPI bus, as on
+the board (`[tmc5160 ...]`'s `spi_software_*` pins), in SPI mode 3 with
+40-bit datagrams. A reply carries the status byte and the register read
+before, or the data written before, which is how Klipper checks every
+write. The driver comes up as the chip does: GSTAT's reset flag set and
+CHOPCONF 0x10410150, so TOFF is 0 (the driver is off) at 256 microsteps.
+It moves only once Klipper has set it, by the microsteps its MRES gives,
+and with DEDGE on both edges of the step pin. Also modeled: IOIN (version
+0x30), DRV_STATUS (standstill, CS_ACTUAL from IHOLD_IRUN, no errors),
+TSTEP and MSCNT from the steps. The drivers keep their settings over an
+MCU reset. CHOPCONF changes are logged.
+
+The delta: the machine counts the step pulses through the drivers and
+moves the three carriages and the extruder. It uses FLSun's factory
+calibration (delta_radius 171.22, arms 335, the towers at 210.82, 329.33
+and 90 degrees, position_endstop 332). The endstops close at the top of
+the towers. The effector comes from the carriages as in Klipper's delta
+kinematics, and the probe closes 0.18 mm into a flat bed at z 0 (FLSun's
+z_offset -0.18). The carriages start 50 mm below the top and keep their
+places over a reset. The switches' changes and, once a second while
+anything moves, the positions are logged with the effector's position.
+The carriages' heights and the filament moved (mm) go to the bridge's
+`motor_angle[0-3]`. The step and SPI pins send no level events.
+
+`py/config/t1-stage-b.cfg` is the stock printer: its pins, its four
+TMC5160s and the factory calibration. In lockstep (Node, klippy in
+Pyodide):
+
+```sh
+node --experimental-wasm-jspi spike/lockstep_t1.mjs public/qemu/qemu-system-arm.js t1-flash.bin
+```
+
+klippy sets the drivers (32 microsteps on the towers, 16 on the extruder,
+DEDGE on), clears their reset flags at the first enable, and G28 homes in
+two touches to X0 Y0 Z332. PROBE at the center and at X60 Y40 reports
+contact at z -0.014 and -0.010, within one tower step of the bed.
+G1 E10 moves the filament 10 mm, and DUMP_TMC reads the driver back.
+Natively (`KILN_VCLOCK`), the drivers' first enable, a burst of
+synchronous SPI round trips, stalls klippy long enough to starve the
+homing move ("Timer too close"); enabling the steppers before G28 avoids
+it.
+
+In the page: `/?engine=emulated&printer=flsunt1` runs the T1 with klippy
+in lockstep (`public/fw/t1-flash.bin`, `/config/t1-stage-b.cfg`). The 3D
+view has a delta (`src/view/deltaview.ts`): three towers, a carriage on
+each at the height the board reports, the arm pairs, the effector, and a
+fixed round bed. The nozzle is found from the carriages
+(`src/sim/delta.ts`, as Klipper's delta kinematics), and the filament the
+board counts lays the lines. The touchscreen runs on klippy's objects as
+for the Creator 5. G28 homes to Z332, and a square at Z40 prints on the
+bed.
+
+The V400: `kiln-flsun-v400` is the V400's MKS Robin Nano V2, the same
+STM32F103VE and link, so it runs the T1's image (FLSun ships one build
+for both). Its pins come from FLSun's stock V400 printer.cfg: steppers PE3/PE2/!PE4, PE0/PB9/!PE1,
+PB5/PB4/!PB8, extruder PD6/!PD3/!PB3; endstops PA15, PA12, PC4; the
+leveling switch !PA11; hotend PC3/PC1 and bed PA0/PC0 (EPCOS 100K); the
+filament sensor PA4. The geometry is the nominal calibration
+(delta_radius 161.75, arms 345, the towers at 210, 330 and 90 degrees,
+position_endstop 417), and the probe closes with the nozzle 16 mm above
+the bed (FLSun's z_offset 16: the switch hangs below the nozzle).
+
+Its drivers are TMC2209s, each on its own single-wire UART (`uart_pin`
+PD5, PD7, PD4, PD9), which Klipper bit-bangs (`src/tmcuart.c`). The
+driver timestamps the request's edges on the emulated clock, takes the
+bit time from Klipper's sync byte (0xf5: five one-bit edges), decodes the
+8N1 frames and checks the CRC. A write sets the register and counts in
+IFCNT (Klipper reads it back to check the write); a read is answered 8
+bit times after the request (sync 0x05, master address 0xff, the
+register, the data, the CRC) by the line's level at the time the MCU
+samples it, half a bit off its bit clock. The registers are the
+TMC5160's model with the TMC2209's power-on values (TOFF 3), IOIN version
+0x21, and 8 microsteps from the MS pins until GCONF's mstep_reg_select.
+
+`py/config/v400-stage-b.cfg` is the stock V400 with FLSun's PID values.
+Natively and in lockstep (`MACHINE=kiln-flsun-v400 spike/lockstep_t1.mjs`,
+which then uses that config), klippy sets the drivers over UART (16
+microsteps, DEDGE on) with no retries, G28 homes to X0 Y0 Z417, PROBE
+reports contact at z 0.000 and -0.008, G1 E10 moves 10 mm, and DUMP_TMC
+reads version 0x21. In the page, `/?engine=emulated&printer=flsunv400`
+runs it (the same view, scaled by its geometry); G28 homes to Z417 and a
+square at Z40 prints.
+
+The deltas run the bare hardware config. `&config=kiln` runs Kiln OS's
+config of that printer (its `PRINT_START`, macros and extras), staged from
+a Kiln OS tree with the FLSun printers (`py/kiln_flsun_config.py`,
+`KILN_FLSUN=<tree> py/stage.sh`; no Kiln OS release has them yet). The page gives klippy the
+printer's stock host name (`FLSunT1Pro`, `flsun-v400`).
+
+With `server/` running (`docker compose -f server/docker-compose.yml up -d
+--build`, `server/README.md`), an emulated printer also has a real
+Moonraker on the LAN (:7125, OctoPrint-compatible: OrcaSlicer's **Upload
+and Print** starts the print in the tab) and the real HelixScreen in its
+bezel. Without it the page is as before; the kilnos.org build never
+looks for it.
+Its **Printer host** setting puts Moonraker and HelixScreen under the CPU
+and memory of the T1's or the V400's host (measured on them), and the
+**Host load** card shows their load against it (`server/README.md`).
 
 ### In the browser
 

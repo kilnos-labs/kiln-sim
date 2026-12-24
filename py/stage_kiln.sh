@@ -44,7 +44,7 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/klippy" "$T/home/pyodide"
 (cd "$KLIPPY" && find . -name __pycache__ -prune -o \( -name '*.py' -o -name '*.cfg' \) -print | cpio -pdm --quiet "$T/klippy")
 cp "$SIM/build/klippy-kiln/c_helper.so" "$T/klippy/chelper/"
-cp "$HERE/greenlet.py" "$HERE/kiln_lockstep.py" "$T/home/pyodide/"
+cp "$HERE/greenlet.py" "$HERE/kiln_lockstep.py" "$HERE/kiln_shims.py" "$T/home/pyodide/"
 
 C5=$T/usr/share/kiln/klipper/creator5
 mkdir -p "$C5" "$T/usr/share/ad5x/config" "$T/run/kiln/klipper"

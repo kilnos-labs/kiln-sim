@@ -37,7 +37,7 @@ always zero on M-profile, or at FPCAR (bits [2:0] zero), and step by 4.
 +     * stack frames start at SP (whose bits [1:0] are always zero) or
 +     * FPCAR (bits [2:0] zero), and step by 4.
 +     */
-+    if (probe_access_flags(env, addr, 4, MMU_DATA_STORE, mmu_idx, true,
++    if (probe_access_flags(env, addr, 4, MMU_DATA_STORE, arm_to_core_mmu_idx(mmu_idx), true,
 +                           &host, 0) == 0) {
 +        stl_le_p(host, value);
 +        return true;
@@ -52,7 +52,7 @@ always zero on M-profile, or at FPCAR (bits [2:0] zero), and step by 4.
 +    void *host;
 +
 +    /* Fast path: plain RAM the TLB already maps readable (as above) */
-+    if (probe_access_flags(env, addr, 4, MMU_DATA_LOAD, mmu_idx, true,
++    if (probe_access_flags(env, addr, 4, MMU_DATA_LOAD, arm_to_core_mmu_idx(mmu_idx), true,
 +                           &host, 0) == 0) {
 +        *dest = ldl_le_p(host);
 +        return true;

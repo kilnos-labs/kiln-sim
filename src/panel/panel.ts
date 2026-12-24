@@ -68,6 +68,7 @@ export class Panel {
   private jogStep = 10;
   private files: FileInfo[] = [];
   private consoleList!: HTMLElement;
+  private speedSeg?: HTMLElement;
   private settings: PanelSettings;
   private confirmBox!: HTMLElement;
 
@@ -408,6 +409,15 @@ export class Panel {
     return s;
   }
 
+  /** The speed chosen elsewhere (the page's Settings card): its button on */
+  setSpeed(v: number): void {
+    this.speedSeg?.querySelectorAll('button').forEach((b) => {
+      const on = b.textContent === `${v}×`;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', String(on));
+    });
+  }
+
   private addConsole(l: ConsoleLine): void {
     const li = el('li', `hx-c-${l.type}`);
     li.textContent = l.message;
@@ -454,6 +464,7 @@ export class Panel {
     this.refs.speedNow.setAttribute('aria-live', 'polite');
     speed.appendChild(this.refs.speedNow);
     card.appendChild(speed);
+    this.speedSeg = seg;
     const color = el('label', 'hx-field', '<span>Filament color</span>');
     const ci = el('input');
     ci.type = 'color';
