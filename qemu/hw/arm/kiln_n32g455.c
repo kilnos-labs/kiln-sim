@@ -21,6 +21,16 @@
  * "filament present", the dock and grip switches "released". The
  * temperatures go out as events (type 7: unit hotend, value centi-C).
  *
+ * The Flashforge AD5X's two boards run on the same chip (Kiln OS's
+ * ad5x-mainboard and ad5x-eboard builds): kiln-ad5x-mainboard (the
+ * application at 0x08000000, no boot loader) and kiln-ad5x-eboard. Their
+ * world, from Kiln OS ad5x.cfg: the main board steps the CoreXY motors
+ * and Z through TMC2209s on single-wire UARTs, heats the bed and reads the
+ * Y and Z switches and the bed weighing board's probe line; the toolhead
+ * board heats the hotend (behind its 24 V switch) and steps the extruder.
+ * The X switch is on the toolhead board: the host sets it from where the
+ * main board puts the head (motor angles 0-2: x, y, z in mm).
+ *
  * Register layouts from Kiln OS's Klipper tree (lib/stm32f1, the N32G45x
  * ADC header n32g45x_adc.h); the hotends' pins from Kiln OS creator5.cfg.
  *
@@ -73,8 +83,9 @@
 #define DWT_BASE        0xe0001000
 #define NUM_IRQ         96
 
-enum { BOARD_HEATER, BOARD_EBOARD };
+enum { BOARD_HEATER, BOARD_EBOARD, BOARD_AD5X_MAIN, BOARD_AD5X_EBOARD };
 static int board;
+#define AD5X (board >= BOARD_AD5X_MAIN)
 static ARMv7MState armv7m;
 static MemoryRegion flash, flash_alias, sram, sysmem;
 
@@ -229,12 +240,18 @@ static unsigned pin_mode(int port, int pin)
     return (c & 8) ? 2 : 1;
 }
 
+static bool tmc_uart_level(int port, int pin, int *level);
+
 static int pin_level(int port, int pin)
 {
     GpioPort *g = &gpio[port];
     unsigned c = pin_cfg(port, pin);
+    int level;
     if (c & 3) {
         return (g->odr >> pin) & 1;  /* an output reads what it drives */
+    }
+    if (tmc_uart_level(port, pin, &level)) {
+        return level;                /* a stepper driver's UART line */
     }
     if (g->ext_set & (1u << pin)) {
         return (g->ext >> pin) & 1;
@@ -246,6 +263,11 @@ static int pin_level(int port, int pin)
 }
 
 static void hotends_advance(void);
+static void motion_gpio(int port, uint32_t old_odr);
+
+/* Pins whose level changes don't go out as events (the AD5X's step and
+ * driver UART pins: the motion's positions go to the host instead) */
+static uint32_t quiet_pins[NPORTS];
 
 static void gpio_changed(int port, uint32_t old_odr, uint32_t old_cr[2])
 {
@@ -256,7 +278,7 @@ static void gpio_changed(int port, uint32_t old_odr, uint32_t old_cr[2])
             kiln_event(EV_GPIO_MODE, port, pin, pin_mode(port, pin));
         }
         if (((old_odr ^ g->odr) >> pin) & 1 || was != pin_cfg(port, pin)) {
-            if (pin_mode(port, pin) == 1) {
+            if (pin_mode(port, pin) == 1 && !((quiet_pins[port] >> pin) & 1)) {
                 int level = (g->odr >> pin) & 1;
                 kiln_event(EV_GPIO_LEVEL, port, pin, level);
             }
@@ -307,6 +329,9 @@ static void gpio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     gpio_changed(port, old_odr, old_cr);
+    if (AD5X && g->odr != old_odr) {
+        motion_gpio(port, old_odr);
+    }
 }
 
 static const MemoryRegionOps gpio_ops = {
@@ -435,6 +460,15 @@ static void usart_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         break;
     }
     usart_update();
+    /*
+     * The chardev stops watching its input while the USART can't take a
+     * byte (disabled, or RXNE set) and looks again only when told: a host
+     * that connects before the firmware turns the USART on would otherwise
+     * never be read. Under icount nothing else wakes the main loop.
+     */
+    if (!KB && (off == 0x00 || off == 0x0c) && usart_can_receive(NULL)) {
+        qemu_chr_fe_accept_input(&usart_chr);
+    }
 }
 
 static const MemoryRegionOps usart_ops = {
@@ -581,12 +615,61 @@ static void hotend_advance(Hotend *h, int64_t now)
     h->t_last = now;
 }
 
+/*
+ * The AD5X's heaters, the same two-node model with each one's figures. The
+ * hotend (toolhead board: heater PA8 behind the 24 V switch PB7, Generic
+ * 3950 on PA0) as the Creator 5's. The bed (main board: heater PB9,
+ * Generic 3950 on PA0): a 220 x 220 mm plate, its heater assumed 500 W
+ * (Kiln's max_power 0.4: 200 W at most), so it holds about 100 C over the
+ * room at full power, as a bed rated to 110 C must.
+ */
+typedef struct {
+    int heater_port, heater_pin, sensor_port, sensor_pin;
+    int switch_port, switch_pin;   /* -1: no 24 V switch */
+    double power_w, block_j_per_k, sensor_j_per_k, coupling_w_per_k, loss_w_per_k;
+    double block, temp;
+    int64_t t_last;
+} Ad5xHeater;
+static Ad5xHeater ad5x_heater;   /* the board's one heater */
+
+static bool ad5x_heating(Ad5xHeater *h)
+{
+    if (h->switch_port >= 0 && !(pin_mode(h->switch_port, h->switch_pin) == 1
+                                 && ((gpio[h->switch_port].odr >> h->switch_pin) & 1))) {
+        return false;
+    }
+    return pin_mode(h->heater_port, h->heater_pin) == 1
+        && ((gpio[h->heater_port].odr >> h->heater_pin) & 1);
+}
+
+static void ad5x_heater_advance(Ad5xHeater *h, int64_t now)
+{
+    if (now <= h->t_last) {
+        return;
+    }
+    double dt = (now - h->t_last) * 1e-9;
+    double p = ad5x_heating(h) ? h->power_w : 0.0;
+    int n = MAX(1, (int)ceil(dt / 0.05));
+    double h1 = dt / n;
+    for (int i = 0; i < n; i++) {
+        double flow = h->coupling_w_per_k * (h->block - h->temp);
+        h->block += h1 * (p - flow - h->loss_w_per_k * (h->block - AMBIENT_C))
+                    / h->block_j_per_k;
+        h->temp += h1 * flow / h->sensor_j_per_k;
+    }
+    h->t_last = now;
+}
+
 static void hotends_advance(void)
 {
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (AD5X) {
+        ad5x_heater_advance(&ad5x_heater, now);
+        return;
+    }
     if (board != BOARD_HEATER) {
         return;
     }
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     for (int i = 0; i < HOTENDS; i++) {
         hotend_advance(&hotends[i], now);
     }
@@ -595,6 +678,14 @@ static void hotends_advance(void)
 static double board_temp(int port, int pin, bool *is_thermistor)
 {
     *is_thermistor = false;
+    if (AD5X) {
+        if (ad5x_heater.sensor_port == port && ad5x_heater.sensor_pin == pin) {
+            hotends_advance();
+            *is_thermistor = true;
+            return ad5x_heater.temp;
+        }
+        return 0;
+    }
     if (board != BOARD_HEATER) {
         return 0;
     }
@@ -613,6 +704,11 @@ static double board_temp(int port, int pin, bool *is_thermistor)
 static void thermal_report(void *opaque)
 {
     hotends_advance();
+    if (AD5X) {
+        kiln_event(EV_TEMP, 0, 0, (uint32_t)(int32_t)lround(ad5x_heater.temp * 100));
+        timer_mod(thermal_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100000000);
+        return;
+    }
     for (int i = 0; i < HOTENDS; i++) {
         kiln_event(EV_TEMP, i, 0, (uint32_t)(int32_t)lround(hotends[i].temp * 100));
     }
@@ -621,8 +717,14 @@ static void thermal_report(void *opaque)
 
 /* The switches as at rest: filament in every sensor, docks and grips
  * released (pins with pull-ups, active low: "!" in the config) */
+static void ad5x_inputs(void);
+
 static void board_inputs(void)
 {
+    if (AD5X) {
+        ad5x_inputs();
+        return;
+    }
     if (board != BOARD_HEATER) {
         return;
     }
@@ -636,6 +738,486 @@ static void board_inputs(void)
     for (unsigned i = 0; i < ARRAY_SIZE(in); i++) {
         gpio_set_input(in[i].port, in[i].pin, in[i].level);
     }
+}
+
+/****************************************************************
+ * The AD5X: its motors, their TMC2209 drivers, its switches
+ ****************************************************************/
+
+/*
+ * The drivers (Kiln OS ad5x.cfg [tmc2209 ...] uart_pin), each on its own
+ * single-wire UART that Klipper bit-bangs (src/tmcuart.c: 8N1 frames, LSB
+ * first), as the FLSun V400's in kiln_flsun.c. The driver times the
+ * request's edges, decodes it (sync, address 0, register with bit 7 set for
+ * a write, 4 data bytes, CRC8), takes a write (IFCNT counts it) and answers
+ * a read 8 bit times after the request (sync 0x05, master address 0xff,
+ * register, data, CRC8) by the line's level at the virtual time the MCU
+ * samples it. GSTAT has the reset flag from power on; IOIN the version;
+ * CHOPCONF's TOFF switches the driver and MRES gives the microsteps
+ * (without GCONF's mstep_reg_select the MS pins give 8); DRV_STATUS
+ * standstill and CS_ACTUAL. The drivers keep their settings over an MCU
+ * reset (their own supply).
+ */
+#define TMC_FCLK        12000000.0
+#define TMC_GCONF       0x00
+#define TMC_GSTAT       0x01
+#define TMC_IFCNT       0x02
+#define TMC2209_IOIN    0x06
+#define TMC_IHOLD_IRUN  0x10
+#define TMC_TSTEP       0x12
+#define TMC_MSCNT       0x6a
+#define TMC_CHOPCONF    0x6c
+#define TMC_DRV_STATUS  0x6f
+#define TMC_PWMCONF     0x70
+#define UART_MAX_EDGES  128
+typedef struct {
+    int uart[2];                 /* port, pin */
+    uint32_t reg[128];
+    uint32_t gstat, mscnt;
+    int64_t last_step_ns, step_interval_ns;
+    uint64_t datagrams;
+    int64_t edge_ns[UART_MAX_EDGES];
+    int nedges;
+    int64_t bit_ns;
+    int64_t reply_ns;            /* the reply's start bit (0: no reply) */
+    uint8_t reply_bytes[8];
+} Tmc;
+
+/*
+ * The motors. Main board (Kiln OS ad5x.cfg): stepper_x (the CoreXY's A
+ * motor, x + y) step PB13, dir PB12, enable !PB1; stepper_y (B, x - y)
+ * PC4, PA7, !PA2; stepper_z PC7, PC8, !PB14; rotation_distance 40, 40, 8.
+ * Toolhead board: the extruder step PB14, dir !PB15, enable !PB12,
+ * rotation_distance 4.39185. A dir pin's "forward" level is high, low
+ * with "!".
+ */
+typedef struct {
+    char name;
+    int step_port, step_pin, dir_port, dir_pin, en_port, en_pin;
+    int fwd_level;
+    double rotation_distance;
+    int tmc_port, tmc_pin;
+    double pos;       /* mm the motor moved Klipper's way */
+    uint64_t steps;
+} Ad5xAxis;
+#define AD5X_AXES_MAX 3
+static Ad5xAxis ad5x_axes[AD5X_AXES_MAX];
+static Tmc tmcs[AD5X_AXES_MAX];
+static int n_axes;
+static uint32_t step_pins[NPORTS];
+
+static const Ad5xAxis ad5x_main_axes[] = {
+    { 'x', 1, 13, 1, 12, 1, 1, 1, 40.0, 1, 11 },
+    { 'y', 2, 4, 0, 7, 0, 2, 1, 40.0, 1, 0 },
+    { 'z', 2, 7, 2, 8, 1, 14, 1, 8.0, 1, 15 },
+};
+static const Ad5xAxis ad5x_eboard_axes[] = {
+    { 'e', 1, 14, 1, 15, 1, 12, 0, 4.39185, 1, 10 },
+};
+
+/*
+ * Where the printer is when it powers on: the head mid-bed, the bed 20 mm
+ * above the bottom (Z homes to its switch at the bottom, z 220).
+ * Klipper's positions: stepper_x = x + y, stepper_y = x - y.
+ */
+#define AD5X_START_X 110.0
+#define AD5X_START_Y 110.0
+#define AD5X_START_Z 200.0
+/* The switches (Kiln OS ad5x.cfg): Y at y 220 (!PC12: pressed reads low),
+ * Z at z 220 (PD2: pressed reads high); X at x 220 on the toolhead board
+ * (!eboard:PA15), set by the host. The probe (!PB3): the bed weighing
+ * board pulls it low when the nozzle presses the bed, here once the
+ * nozzle is AD5X_PROBE_TRIGGER mm into the plate (z 0 is the plate). */
+#define AD5X_Y_SWITCH  220.0
+#define AD5X_Z_SWITCH  220.0
+#define AD5X_PROBE_TRIGGER 0.05
+static bool y_pressed, z_pressed, probe_pressed;
+
+static const char *ad5x_tag(void)
+{
+    return board == BOARD_AD5X_MAIN ? "ad5x-main" : "ad5x-eboard";
+}
+
+static void tmc_power_on(Tmc *t)
+{
+    memset(t->reg, 0, sizeof(t->reg));
+    t->reg[TMC_GCONF] = 0x00000101;      /* I_scale_analog, multistep_filt */
+    t->reg[TMC_CHOPCONF] = 0x10000053;   /* TOFF 3: on; MRES 0 */
+    t->reg[TMC_PWMCONF] = 0xc10d0024;
+    t->gstat = 1;                        /* reset */
+    t->mscnt = 0;
+    t->last_step_ns = INT64_MIN / 2;
+    t->step_interval_ns = 0;
+    t->nedges = 0;
+    t->reply_ns = 0;
+}
+
+static unsigned tmc_microsteps(Tmc *t)
+{
+    if (!((t->reg[TMC_GCONF] >> 7) & 1)) {
+        return 8;   /* mstep_reg_select 0: the MS pins */
+    }
+    return 256u >> MIN((t->reg[TMC_CHOPCONF] >> 24) & 0xf, 8u);
+}
+
+static bool tmc_on(Tmc *t)
+{
+    return t->reg[TMC_CHOPCONF] & 0xf;   /* TOFF */
+}
+
+static bool tmc_dedge(Tmc *t)
+{
+    return (t->reg[TMC_CHOPCONF] >> 29) & 1;
+}
+
+static bool tmc_standstill(Tmc *t, int64_t now)
+{
+    return now - t->last_step_ns > (int64_t)(1048576 / TMC_FCLK * 1e9);
+}
+
+static uint32_t tmc_read(Tmc *t, unsigned addr, int64_t now)
+{
+    bool stst = tmc_standstill(t, now);
+    switch (addr) {
+    case TMC2209_IOIN:
+        return 0x21u << 24;
+    case TMC_GSTAT:
+        return t->gstat;
+    case TMC_TSTEP: {
+        if (stst || t->step_interval_ns <= 0) {
+            return 0xfffff;
+        }
+        double tstep = t->step_interval_ns * 1e-9 * TMC_FCLK
+            / (256.0 / tmc_microsteps(t));
+        return (uint32_t)CLAMP(tstep, 1.0, 1048575.0);
+    }
+    case TMC_MSCNT:
+        return t->mscnt;
+    case TMC_DRV_STATUS: {
+        uint32_t ihold_irun = t->reg[TMC_IHOLD_IRUN];
+        uint32_t cs = stst ? ihold_irun & 0x1f : (ihold_irun >> 8) & 0x1f;
+        return ((uint32_t)stst << 31) | (cs << 16);
+    }
+    }
+    return t->reg[addr];
+}
+
+static void tmc_write(Tmc *t, unsigned addr, uint32_t data)
+{
+    if (addr == TMC_GSTAT) {
+        t->gstat &= ~data;
+        return;
+    }
+    if (addr == TMC_CHOPCONF && data != t->reg[addr]) {
+        qemu_log("kiln-%s: tmc2209 %c chopconf 0x%08x: toff %u, mres %u "
+                 "microsteps\n", ad5x_tag(), ad5x_axes[t - tmcs].name, data,
+                 data & 0xf, 256u >> MIN((data >> 24) & 0xf, 8u));
+    }
+    t->reg[addr] = data;
+}
+
+/* The TMC UART's CRC8 (polynomial 0x07, the bytes LSB first) */
+static uint8_t tmc_crc8(const uint8_t *data, int len)
+{
+    uint8_t crc = 0;
+    for (int i = 0; i < len; i++) {
+        uint8_t b = data[i];
+        for (int k = 0; k < 8; k++) {
+            if ((crc >> 7) ^ (b & 1)) {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc <<= 1;
+            }
+            b >>= 1;
+        }
+    }
+    return crc;
+}
+
+/*
+ * The request's frames from its edges. The line idles high; the first
+ * edge is the sync byte's start bit. Klipper sends the sync byte as 0xf5
+ * (start 0, then 1 0 1 0 1: one bit between each of the first five
+ * edges), which gives the bit time. Bits after the last edge are high.
+ */
+static int tmc_uart_frames(Tmc *t, uint8_t *out, int max)
+{
+    int n = t->nedges;
+    if (n < 5) {
+        return 0;
+    }
+    int64_t b = (t->edge_ns[4] - t->edge_ns[0]) / 4;
+    if (b <= 0) {
+        return 0;
+    }
+    t->bit_ns = b;
+    uint8_t bits[10 * 8];
+    int nbits = 0;
+    for (int i = 0; i + 1 < n && nbits < (int)sizeof(bits); i++) {
+        int64_t dt = t->edge_ns[i + 1] - t->edge_ns[i];
+        int k = (int)((dt + b / 2) / b);
+        for (int j = 0; j < k && nbits < (int)sizeof(bits); j++) {
+            bits[nbits++] = i & 1;   /* after an even edge: low */
+        }
+    }
+    while (nbits < (int)sizeof(bits)) {
+        bits[nbits++] = 1;
+    }
+    int frames = 0;
+    for (int f = 0; f < max && f < 8; f++) {
+        const uint8_t *fb = bits + 10 * f;
+        if (fb[0] != 0 || fb[9] != 1) {
+            break;
+        }
+        uint8_t v = 0;
+        for (int k = 0; k < 8; k++) {
+            v |= fb[1 + k] << k;
+        }
+        out[frames++] = v;
+    }
+    return frames;
+}
+
+/* The request is complete: take it, and answer a read */
+static void tmc_uart_finish(Tmc *t)
+{
+    uint8_t m[8];
+    int frames = tmc_uart_frames(t, m, 8);
+    int64_t start = t->nedges ? t->edge_ns[0] : 0;
+    t->nedges = 0;
+    if (frames < 4 || (m[0] & 0x0f) != 0x05 || m[1] != 0) {
+        qemu_log("kiln-%s: tmc2209 %c: not a request (%d frames)\n",
+                 ad5x_tag(), ad5x_axes[t - tmcs].name, frames);
+        return;
+    }
+    bool write = m[2] & 0x80;
+    unsigned addr = m[2] & 0x7f;
+    int len = write ? 8 : 4;
+    if (frames < len || tmc_crc8(m, len - 1) != m[len - 1]) {
+        qemu_log("kiln-%s: tmc2209 %c: bad request (%d frames, crc)\n",
+                 ad5x_tag(), ad5x_axes[t - tmcs].name, frames);
+        return;
+    }
+    t->datagrams++;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (write) {
+        tmc_write(t, addr, ldl_be_p(m + 3));
+        t->reg[TMC_IFCNT] = (t->reg[TMC_IFCNT] + 1) & 0xff;
+        return;
+    }
+    uint32_t v = tmc_read(t, addr, now);
+    t->reply_bytes[0] = 0x05;
+    t->reply_bytes[1] = 0xff;
+    t->reply_bytes[2] = addr;
+    stl_be_p(t->reply_bytes + 3, v);
+    t->reply_bytes[7] = tmc_crc8(t->reply_bytes, 7);
+    /* SENDDELAY 8 bit times after the request; the edges half a bit off
+     * the MCU's bit clock (the request's edges), so it samples mid-bit */
+    t->reply_ns = start + (len * 10 + 8) * t->bit_ns + t->bit_ns / 2;
+}
+
+/* A write changed a port's outputs: the UART lines the MCU drives */
+static void tmc_uart_gpio(int port, uint32_t old_odr)
+{
+    uint32_t changed = old_odr ^ gpio[port].odr;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    for (int i = 0; i < n_axes; i++) {
+        Tmc *t = &tmcs[i];
+        if (t->uart[0] != port || !((changed >> t->uart[1]) & 1)
+            || pin_mode(port, t->uart[1]) != 1) {
+            continue;
+        }
+        if (t->nedges && t->bit_ns
+            && now - t->edge_ns[t->nedges - 1] > 12 * t->bit_ns) {
+            tmc_uart_finish(t);   /* a write, done long ago */
+        }
+        if (t->nedges == 0) {
+            t->reply_ns = 0;
+            if ((gpio[port].odr >> t->uart[1]) & 1) {
+                continue;         /* not a start bit */
+            }
+        }
+        if (t->nedges < UART_MAX_EDGES) {
+            t->edge_ns[t->nedges++] = now;
+        }
+        if (t->nedges == 5) {
+            t->bit_ns = (t->edge_ns[4] - t->edge_ns[0]) / 4;
+        }
+    }
+}
+
+/* The level a driver holds its UART line at while the MCU listens (true:
+ * the pin is a driver's line) */
+static bool tmc_uart_level(int port, int pin, int *level)
+{
+    if (!AD5X) {
+        return false;
+    }
+    for (int i = 0; i < n_axes; i++) {
+        Tmc *t = &tmcs[i];
+        if (t->uart[0] != port || t->uart[1] != pin) {
+            continue;
+        }
+        if (t->nedges) {
+            tmc_uart_finish(t);   /* the MCU listens: the request is done */
+        }
+        *level = 1;
+        if (t->reply_ns) {
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            int64_t k = now >= t->reply_ns ? (now - t->reply_ns) / t->bit_ns : -1;
+            if (k >= 0 && k < 80) {
+                int f = k / 10, bit = k % 10;
+                *level = bit == 0 ? 0 : bit == 9 ? 1
+                    : (t->reply_bytes[f] >> (bit - 1)) & 1;
+            } else if (k >= 80) {
+                t->reply_ns = 0;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/* The head (x, y) and the bed (z) from the main board's motors */
+static void ad5x_position(double p[3])
+{
+    p[0] = (ad5x_axes[0].pos + ad5x_axes[1].pos) / 2;
+    p[1] = (ad5x_axes[0].pos - ad5x_axes[1].pos) / 2;
+    p[2] = ad5x_axes[2].pos;
+}
+
+/* The switches on where the motors are now; the positions to the host */
+static void ad5x_inputs(void)
+{
+    if (board == BOARD_AD5X_EBOARD) {
+        /* the head's filament sensor: filament present (Kiln OS ad5x.cfg:
+         * present at <= 0.30 of full scale); the cutter lever at rest */
+        if (!(gpio[0].ext_set & (1u << 15))) {
+            gpio_set_input(0, 15, 1);   /* the X switch: released */
+        }
+        if (!analog_level[0][3]) {
+            analog_level[0][3] = 800;
+        }
+        kiln_publish_angle(0, ad5x_axes[0].pos);
+        return;
+    }
+    double p[3];
+    ad5x_position(p);
+    bool y = p[1] >= AD5X_Y_SWITCH, z = p[2] >= AD5X_Z_SWITCH;
+    bool probe = p[2] <= -AD5X_PROBE_TRIGGER;
+    if (y != y_pressed || z != z_pressed || probe != probe_pressed) {
+        qemu_log("kiln-ad5x-main: at %.3f %.3f %.3f: Y switch %s, Z switch %s, "
+                 "probe %s\n", p[0], p[1], p[2], y ? "pressed" : "released",
+                 z ? "pressed" : "released", probe ? "pressed" : "open");
+        y_pressed = y;
+        z_pressed = z;
+        probe_pressed = probe;
+    }
+    gpio_set_input(2, 12, !y);
+    gpio_set_input(3, 2, z);
+    gpio_set_input(1, 3, !probe);
+    for (int i = 0; i < 3; i++) {
+        kiln_publish_angle(i, p[i]);   /* mm, not rad, on this board */
+    }
+}
+
+/*
+ * A write changed a port's outputs: the drivers' UART lines, then the step
+ * pins. A step pin's rising edge (and its falling edge with DEDGE), with
+ * the driver enabled (enable pin low, TOFF set), moves the motor one
+ * microstep of the driver's resolution (MRES).
+ */
+static void motion_gpio(int port, uint32_t old_odr)
+{
+    uint32_t changed = old_odr ^ gpio[port].odr;
+    bool moved = false;
+    tmc_uart_gpio(port, old_odr);
+    if (!(changed & step_pins[port])) {
+        return;
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    for (int a = 0; a < n_axes; a++) {
+        Ad5xAxis *x = &ad5x_axes[a];
+        Tmc *t = &tmcs[a];
+        if (x->step_port != port || !((changed >> x->step_pin) & 1)
+            || pin_mode(x->step_port, x->step_pin) != 1) {
+            continue;
+        }
+        bool rising = (gpio[port].odr >> x->step_pin) & 1;
+        if ((!rising && !tmc_dedge(t))
+            || pin_level(x->en_port, x->en_pin) || !tmc_on(t)) {
+            continue;
+        }
+        unsigned usteps = tmc_microsteps(t);
+        int dir = pin_level(x->dir_port, x->dir_pin);
+        double mm = x->rotation_distance / (200.0 * usteps);
+        x->pos += dir == x->fwd_level ? mm : -mm;
+        x->steps++;
+        t->mscnt = (t->mscnt + (dir ? 1 : -1) * (int)(256 / usteps)) & 1023;
+        t->step_interval_ns = now - t->last_step_ns;
+        t->last_step_ns = now;
+        moved = true;
+    }
+    if (moved) {
+        ad5x_inputs();
+    }
+}
+
+/* Once a second, when anything moved: where the motors are (-D) */
+static QEMUTimer *motion_log_timer;
+static void motion_log(void *opaque)
+{
+    static uint64_t logged[AD5X_AXES_MAX];
+    bool moved = false;
+    for (int a = 0; a < n_axes; a++) {
+        moved |= ad5x_axes[a].steps != logged[a];
+        logged[a] = ad5x_axes[a].steps;
+    }
+    if (moved) {
+        if (board == BOARD_AD5X_MAIN) {
+            double p[3];
+            ad5x_position(p);
+            qemu_log("kiln-ad5x-main: at x %.4f y %.4f z %.4f\n", p[0], p[1], p[2]);
+        } else {
+            qemu_log("kiln-ad5x-eboard: extruder at %.4f\n", ad5x_axes[0].pos);
+        }
+    }
+    timer_mod(motion_log_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000000);
+}
+
+static void ad5x_init(void)
+{
+    if (board == BOARD_AD5X_MAIN) {
+        n_axes = ARRAY_SIZE(ad5x_main_axes);
+        memcpy(ad5x_axes, ad5x_main_axes, sizeof(ad5x_main_axes));
+        ad5x_axes[0].pos = AD5X_START_X + AD5X_START_Y;
+        ad5x_axes[1].pos = AD5X_START_X - AD5X_START_Y;
+        ad5x_axes[2].pos = AD5X_START_Z;
+        ad5x_heater = (Ad5xHeater){ 1, 9, 0, 0, -1, -1,
+                                    500.0, 600.0, 60.0, 20.0, 2.0 };
+    } else {
+        n_axes = ARRAY_SIZE(ad5x_eboard_axes);
+        memcpy(ad5x_axes, ad5x_eboard_axes, sizeof(ad5x_eboard_axes));
+        ad5x_heater = (Ad5xHeater){ 0, 8, 0, 0, 1, 7,
+                                    HOTEND_POWER_W, HOTEND_BLOCK_J_PER_K,
+                                    HOTEND_SENSOR_J_PER_K, HOTEND_COUPLING_W_PER_K,
+                                    HOTEND_LOSS_W_PER_K };
+    }
+    ad5x_heater.block = ad5x_heater.temp = AMBIENT_C;
+    for (int a = 0; a < n_axes; a++) {
+        Ad5xAxis *x = &ad5x_axes[a];
+        Tmc *t = &tmcs[a];
+        t->uart[0] = x->tmc_port;
+        t->uart[1] = x->tmc_pin;
+        tmc_power_on(t);
+        step_pins[x->step_port] |= 1u << x->step_pin;
+        quiet_pins[x->step_port] |= 1u << x->step_pin;
+        quiet_pins[t->uart[0]] |= 1u << t->uart[1];
+    }
+    thermal_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, thermal_report, NULL);
+    timer_mod(thermal_timer, 100000000);
+    motion_log_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, motion_log, NULL);
+    timer_mod(motion_log_timer, 1000000000);
 }
 
 /****************************************************************
@@ -799,8 +1381,11 @@ static void kiln_n32_init(MachineState *machine, int which)
     qdev_prop_set_uint8(dev, "num-prio-bits", 4);
     qdev_prop_set_string(dev, "cpu-type", ARM_CPU_TYPE_NAME("cortex-m4"));
     icount_relaxed_io = !getenv("KILN_EXACT_IO");
-    qdev_prop_set_uint32(dev, "init-svtor", APP_BASE);
-    qdev_prop_set_uint32(dev, "init-nsvtor", APP_BASE);
+    /* the AD5X's main board has no boot loader: its application is at the
+     * start of the flash */
+    uint32_t app = which == BOARD_AD5X_MAIN ? FLASH_BASE : APP_BASE;
+    qdev_prop_set_uint32(dev, "init-svtor", app);
+    qdev_prop_set_uint32(dev, "init-nsvtor", app);
     qdev_connect_clock_in(dev, "cpuclk", cpuclk);
     qdev_connect_clock_in(dev, "refclk", refclk);
     object_property_set_link(OBJECT(&armv7m), "memory", OBJECT(sys), &error_abort);
@@ -815,6 +1400,9 @@ static void kiln_n32_init(MachineState *machine, int which)
         thermal_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, thermal_report, NULL);
         timer_mod(thermal_timer, 100000000);
     }
+    if (AD5X) {
+        ad5x_init();
+    }
 
     static const KilnHostHooks hooks = { .level = gpio_set_input, .analog = analog_set };
     kiln_common_init(&hooks);
@@ -822,7 +1410,7 @@ static void kiln_n32_init(MachineState *machine, int which)
     usart_irq = qdev_get_gpio_in(dev, USART1_IRQ);
     if (KB) {
         /* Kiln OS creator5.cfg: the toolhead board at 460800, the heater
-         * board at 230400 */
+         * board at 230400; ad5x.cfg: both AD5X boards at 230400 */
         kiln_serial_attach(usart_bridge_can_receive, usart_bridge_receive,
                            which == BOARD_EBOARD ? 460800 : 230400);
     } else {
@@ -864,3 +1452,33 @@ static void kiln_eboard_machine_init(MachineClass *mc)
     mc->default_ram_size = 0;
 }
 DEFINE_MACHINE_ARM("kiln-c5-eboard", kiln_eboard_machine_init)
+
+static void kiln_ad5x_main_init(MachineState *m)
+{
+    kiln_n32_init(m, BOARD_AD5X_MAIN);
+}
+
+static void kiln_ad5x_eboard_init(MachineState *m)
+{
+    kiln_n32_init(m, BOARD_AD5X_EBOARD);
+}
+
+static void kiln_ad5x_main_machine_init(MachineClass *mc)
+{
+    static const char * const valid_cpu_types[] = { ARM_CPU_TYPE_NAME("cortex-m4"), NULL };
+    mc->desc = "Kiln simulator: Flashforge AD5X main board (N32G455, Cortex-M4F)";
+    mc->init = kiln_ad5x_main_init;
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 0;
+}
+DEFINE_MACHINE_ARM("kiln-ad5x-mainboard", kiln_ad5x_main_machine_init)
+
+static void kiln_ad5x_eboard_machine_init(MachineClass *mc)
+{
+    static const char * const valid_cpu_types[] = { ARM_CPU_TYPE_NAME("cortex-m4"), NULL };
+    mc->desc = "Kiln simulator: Flashforge AD5X toolhead board (N32G455, Cortex-M4F)";
+    mc->init = kiln_ad5x_eboard_init;
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 0;
+}
+DEFINE_MACHINE_ARM("kiln-ad5x-eboard", kiln_ad5x_eboard_machine_init)

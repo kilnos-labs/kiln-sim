@@ -8,13 +8,16 @@
 
 import type { FromKlipper, ToKlipper } from './klipper.worker';
 import type { Status } from '../sim/moonraker';
+import type { DiskFiles } from './disk';
 
 export interface KlipperSessionOptions {
   pyodide: string;             // where Pyodide is served (URL, ending in /)
   speed: number;               // printer seconds per wall second, at most (as fast as it goes when it can't)
   motors?: 'demo' | 'foc';     // the main board: ideal motors (default) or SimpleFOC and stage C on a motor plant
   plantModel?: boolean;        // foc: the plant as Kiln's own model instead of the fast one
+  disk?: DiskFiles;            // back on after a power cut: the disk as the plug left it (disk.ts)
   onStage?: (s: string) => void;
+  onKlippyLoad?: (here: number, host: number) => void; // klippy's load (klippyhost.js)
   onLog?: (s: string) => void;
   onResponse?: (s: string) => void;
   onStatus?: (st: Status) => void;
@@ -29,6 +32,11 @@ export interface KlipperSession {
   gcode(line: string): void;
   addFile(name: string, text: string): void;  // into klippy's virtual_sdcard
   setSpeed(speed: number): void;
+  setPaused(paused: boolean): void;
+  /** Charge klippy's work to the printer's clock as on this host ('t1', 'v400'), or not */
+  setHost(host: string | null): void;
+  /** Pull the plug: the disk as it is (the session is dead after) */
+  powerOff(): Promise<DiskFiles>;
   /** HelixScreen's WebSocket to Moonraker (moonshim.ts in the worker) */
   moon(client: number, op: 'open' | 'send' | 'close', text?: string): void;
   /** Where Moonraker's events for HelixScreen go */
@@ -55,6 +63,7 @@ export function startKlipperSession(o: KlipperSessionOptions): KlipperSession {
   let httpId = 1;
   const motionWaiting = new Map<number, (points: number[][] | null) => void>();
   let motionId = 1;
+  let onDisk: ((f: DiskFiles) => void) | null = null;
   worker.onmessage = (e: MessageEvent<FromKlipper>) => {
     const m = e.data;
     if (m.kind === 'stage') o.onStage?.(m.text);
@@ -66,13 +75,21 @@ export function startKlipperSession(o: KlipperSessionOptions): KlipperSession {
     else if (m.kind === 'moon') session.onMoon?.(m);
     else if (m.kind === 'http') { httpWaiting.get(m.id)?.(m); httpWaiting.delete(m.id); }
     else if (m.kind === 'motion') { motionWaiting.get(m.id)?.(m.points); motionWaiting.delete(m.id); }
+    else if (m.kind === 'disk') onDisk?.(m.files);
+    else if (m.kind === 'load') o.onKlippyLoad?.(m.here, m.host);
   };
   worker.onerror = (e) => o.onExit?.(`could not start: ${e.message}`);
-  send({ kind: 'start', pyodide: o.pyodide, speed: o.speed, motors: o.motors ?? 'demo', plantModel: !!o.plantModel });
+  send({ kind: 'start', pyodide: o.pyodide, speed: o.speed, motors: o.motors ?? 'demo', plantModel: !!o.plantModel, disk: o.disk });
   session = {
     gcode: (line) => send({ kind: 'gcode', line }),
     addFile: (name, text) => send({ kind: 'file', name, text }),
     setSpeed: (speed) => send({ kind: 'speed', speed }),
+    setPaused: (paused) => send({ kind: 'pause', paused }),
+    setHost: (host) => send({ kind: 'host', host }),
+    powerOff: () => new Promise((resolve) => {
+      onDisk = (files) => { worker.terminate(); resolve(files); };
+      send({ kind: 'power-off' });
+    }),
     moon: (client, op, text) => send({ kind: 'moon', client, op, text }),
     onMoon: null,
     http: (method, url, contentType, body) => new Promise((resolve) => {

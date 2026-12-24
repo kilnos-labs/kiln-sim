@@ -4,7 +4,8 @@
 // Coordinates: printer X -> three x, printer Y -> three -z, printer Z ->
 // three y (up). The nozzle stays at a fixed height; the bed sits Z below
 // it, carrying the printed part. The Creator 5 Pro has its own detailed
-// model (creator5.ts); other printers get the generic one here.
+// model (creator5.ts), a delta has deltaview.ts (its bed stays put, the
+// head moves in Z); other printers get the generic one here.
 //
 // Copyright (C) 2026  Hunter Laux
 // This file may be distributed under the terms of the GNU GPLv3 license.
@@ -14,6 +15,14 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Deposit, SimPrinter } from '../sim/printer';
 import { Creator5Model } from './creator5';
 import { Christmas } from '../xmas/snow';
+import { DeltaModel } from './deltaview';
+import { Ad5xModel } from './ad5x';
+
+// A printer-specific model: its parts the scene moves and lights
+type PrinterModel = Pick<Creator5Model, 'root' | 'bed' | 'beam' | 'head' | 'bedHeat' | 'nozzleTip' | 'fanBlades' | 'nozzleY' | 'partY'> & {
+  fixedBed?: boolean; // the bed doesn't move in Z (a delta)
+  update(pos: ArrayLike<number>, dt: number, printer: SimPrinter): void;
+};
 
 const LINE_W = 0.45;
 const LINE_H = 0.2;
@@ -47,7 +56,7 @@ export class PrinterScene {
   private pulleys: THREE.Group[] = [];
   private belts!: THREE.LineSegments;
   private printer!: SimPrinter;
-  private model: Creator5Model | null = null; // a printer-specific model
+  private model: PrinterModel | null = null; // a printer-specific model
   private userMoved = false; // the camera was moved by the user
   private christmas: Christmas | null = null; // Christmas week's snow and lights
   private christmasStill: boolean | null = null; // null: not Christmas week
@@ -61,6 +70,10 @@ export class PrinterScene {
   private tmp = new THREE.Object3D();
   private color = new THREE.Color();
   filamentColor = COLORS.filament;
+  // A USB camera in the chamber (the Peripherals card): high in the front,
+  // looking down at the bed; its picture in a render target
+  private chamberCam = new THREE.PerspectiveCamera(68, 4 / 3, 1, 5000);
+  private chamberRT: THREE.WebGLRenderTarget | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -95,6 +108,7 @@ export class PrinterScene {
     this.build();
     this.resetPart();
     this.frameCamera();
+    this.placeChamberCam();
     this.dressUp();
   }
 
@@ -115,6 +129,37 @@ export class PrinterScene {
     this.scene.add(this.christmas.root);
   }
 
+  // inside the printer's box, near its top front, aimed at the bed's middle
+  private placeChamberCam(): void {
+    this.root.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(this.root);
+    const c = box.getCenter(new THREE.Vector3());
+    const s = box.getSize(new THREE.Vector3());
+    this.chamberCam.position.set(c.x + s.x * 0.12, box.min.y + s.y * 0.72, c.z + s.z * 0.34);
+    this.chamberCam.lookAt(c.x, box.min.y + s.y * 0.12, c.z);
+    this.chamberCam.updateProjectionMatrix();
+  }
+
+  /** The chamber camera's picture, w x h RGBA, top row first */
+  chamberFrame(w: number, h: number): Uint8ClampedArray {
+    if (!this.chamberRT || this.chamberRT.width !== w || this.chamberRT.height !== h) {
+      this.chamberRT?.dispose();
+      this.chamberRT = new THREE.WebGLRenderTarget(w, h);
+      this.chamberRT.texture.colorSpace = THREE.SRGBColorSpace;
+    }
+    this.chamberCam.aspect = w / h;
+    this.chamberCam.updateProjectionMatrix();
+    const prev = this.renderer.getRenderTarget();
+    this.renderer.setRenderTarget(this.chamberRT);
+    this.renderer.render(this.scene, this.chamberCam);
+    this.renderer.setRenderTarget(prev);
+    const px = new Uint8Array(w * h * 4);
+    this.renderer.readRenderTargetPixels(this.chamberRT, 0, 0, w, h, px);
+    const out = new Uint8ClampedArray(w * h * 4); // GL's rows run bottom up
+    for (let y = 0; y < h; y++) out.set(px.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+    return out;
+  }
+
   private mat(color: number, extra: Partial<THREE.MeshStandardMaterialParameters> = {}) {
     return new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.2, ...extra });
   }
@@ -126,7 +171,9 @@ export class PrinterScene {
   }
 
   private build(): void {
-    if (this.printer.profile.id === 'creator5pro') this.buildCreator5();
+    if (this.printer.profile.id === 'creator5pro') this.buildModel(new Creator5Model(this.printer.profile));
+    else if (this.printer.profile.kinematics === 'delta') this.buildModel(new DeltaModel(this.printer.profile));
+    else if (this.printer.profile.id === 'ad5x') this.buildModel(new Ad5xModel(this.printer.profile));
     else this.buildGeneric();
     // the extruded part
     this.active = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), this.mat(this.filamentColor, { roughness: 0.5 }));
@@ -134,9 +181,21 @@ export class PrinterScene {
     this.part.add(this.active);
   }
 
-  private buildCreator5(): void {
-    const m = new Creator5Model(this.printer.profile);
+  private powered = true;
+  /** The printer's power (the top bar's button): a model's touchscreen dark without it */
+  setPowered(on: boolean): void {
+    this.powered = on;
+    (this.model as { setPowered?: (on: boolean) => void } | null)?.setPowered?.(on);
+  }
+
+  /** The IFS's channels (Peripherals), for a model that shows its spools */
+  setLanes(lanes: { lane: number; loaded: boolean }[]): void {
+    (this.model as { setLanes?: (l: typeof lanes) => void } | null)?.setLanes?.(lanes);
+  }
+
+  private buildModel(m: PrinterModel): void {
     this.model = m;
+    (m as { setPowered?: (on: boolean) => void }).setPowered?.(this.powered);
     this.nozzleY = m.nozzleY;
     this.bed = m.bed;
     this.beam = m.beam;
@@ -273,7 +332,8 @@ export class PrinterScene {
     const sphere = new THREE.Box3().setFromObject(this.root).getBoundingSphere(new THREE.Sphere());
     const vfov = THREE.MathUtils.degToRad(this.camera.fov);
     const hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.camera.aspect);
-    const dist = (sphere.radius / Math.sin(Math.min(vfov, hfov) / 2)) * 0.9;
+    // a tall delta fills its sphere top to bottom: no closer than the sphere
+    const dist = (sphere.radius / Math.sin(Math.min(vfov, hfov) / 2)) * (this.model?.fixedBed ? 1.02 : 0.9);
     // the Creator 5's door is on -Y (three +z): from there, a little toward the docks (+X)
     const dir = (this.model ? new THREE.Vector3(0.45, 0.5, 1) : new THREE.Vector3(1, 0.45, 0.45)).normalize();
     this.controls.target.copy(sphere.center);
@@ -368,7 +428,7 @@ export class PrinterScene {
       this.active.visible = true;
     } else this.active.visible = false;
     // moving parts
-    this.bed.position.y = this.nozzleY - pos[2];
+    if (!this.model?.fixedBed) this.bed.position.y = this.nozzleY - pos[2];
     if (this.model) this.model.update(pos, dt, pr);
     else {
       this.beam.position.z = -pos[1];
