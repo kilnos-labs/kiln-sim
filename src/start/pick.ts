@@ -46,7 +46,7 @@ export function showPick(klipper: boolean, search = location.search): void {
     const name = document.createElement('b');
     name.textContent = p.name;
     const what = document.createElement('small');
-    what.textContent = p === SOVOL_M1D ? "Runs Sovol's own Klipper" : deltas.includes(p) ? "Runs Kiln OS's Klipper" : real ? "Runs Kiln OS's Klipper and its touchscreen" : 'Simulated, without Klipper';
+    what.textContent = p === SOVOL_M1D ? "Runs Sovol's own Klipper" : real && p.id === 'u1' ? "Runs Snapmaker's own Klipper" : deltas.includes(p) ? "Runs Kiln OS's Klipper" : real ? "Runs Kiln OS's Klipper and its touchscreen" : 'Simulated, without Klipper';
     const src = PICTURES[`./${p.id}.webp`];
     if (src) {
       const img = document.createElement('img');

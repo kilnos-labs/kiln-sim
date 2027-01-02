@@ -78,6 +78,7 @@ export class WasmBoard {
       else M._wasm_set_input(pin, v.value);
     }
     for (const set of this.chips.values()) set(M);
+    if (this.places) this.setAxes(this.places);
     if (this.plantModel) M._wasm_plant_model?.(1);
     if (this.uuid) {
       for (let i = 0; i < 6; i++) M.HEAPU8[this.buf + i] = parseInt(this.uuid.slice(2 * i, 2 * i + 2), 16);
@@ -103,13 +104,14 @@ export class WasmBoard {
   }
 
   _reset() {
-    const at = this.parkNs = this._now();
+    const at = this.parkNs = this.off ? this.parkNs : this._now();
     // the fresh instance's outputs are at 0 and it doesn't say so: a
     // heater that was on goes off here, a direction pin back to low
     this.owed = this.readEvents();
     for (const [p, type] of this.driven) this.owed.push([at / 1e9, type, p >> 4, p & 15, 0]);
     this.driven.clear();
     this.log(`${this.name}: reset`);
+    if (this.places) this.places = this.axes(this.places.length);
     if (this.delta) this.delta.kept = this._deltaState(this.M).map((v) => v.slice());
     this.resets++;
     this.resetting = (async () => {
@@ -136,6 +138,7 @@ export class WasmBoard {
 
   /** Bytes in to the board; returns how many fitted */
   writeRx(bytes) {
+    if (this.off) return bytes.length; // nobody there: lost
     if (this.resetting) return 0;
     const n = Math.min(bytes.length, BUF);
     this.M.HEAPU8.set(bytes.subarray(0, n), this.buf);
@@ -175,6 +178,14 @@ export class WasmBoard {
     if (this.resetting) {
       // a reset takes no time: the fresh instance parks at once
       this.resetting.then(() => this.resume(untilNs));
+      return;
+    }
+    if (this.off) {
+      // (the clock goes on without it)
+      this.parkNs = Math.max(this.parkNs, untilNs);
+      this.seq++;
+      const s = this.seq;
+      queueMicrotask(() => { for (const w of this.waiters.splice(0)) w(s); });
       return;
     }
     // to the tick at or after untilNs: the host asked for that time
@@ -253,6 +264,21 @@ export class WasmBoard {
     return Array.from(this.M.HEAPF64.subarray(p, p + 4));
   }
 
+  /** The Snapmaker U1's motors on this board (sim_u1.c): the main board's A,
+   *  B and Z, a toolhead's filament (n = 1), mm. A reset moves none of them */
+  axes(n) {
+    const p = this.M._wasm_u1_axes() >> 3;
+    return Array.from(this.M.HEAPF64.subarray(p, p + n));
+  }
+  setAxes(mm) {
+    this.places = mm;
+    this.M.HEAPF64.set(mm, this.M._wasm_u1_axes() >> 3);
+  }
+  /** ... the Z at which its bed meets the nozzle */
+  setBedTop(z) {
+    this._chip('bedtop', (M) => M._wasm_u1_bed_top(z));
+  }
+
   /** An input that swings by itself (a fan's tachometer), Hz */
   setTacho(port, pin, hz) {
     this._chip(`tacho${port * 16 + pin}`, (M) => M._wasm_set_tacho(port * 16 + pin, hz));
@@ -291,6 +317,18 @@ export class WasmBoard {
     const n = M._wasm_shake_read(this.shakeBuf, 512);
     const f = new Float32Array(M.HEAPU8.buffer, this.shakeBuf, n * 2);
     return Array.from({ length: n }, (_, i) => [f[2 * i], f[2 * i + 1]]);
+  }
+
+  /** Switch the board's supply: off holds it in reset (time passes, nothing
+   *  runs), on boots it */
+  power(on) {
+    if (!this.off === !!on) return;
+    if (this.resetting) {
+      this.resetting.then(() => this.power(on));
+      return;
+    }
+    this._reset();
+    this.off = !on;
   }
 
   /** Reset the board (its reset line pulled) */

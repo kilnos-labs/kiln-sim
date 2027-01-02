@@ -27,9 +27,11 @@
  * through kiln_common's supply record: off holds the core in an idle
  * loop in system memory.
  *
- * The main board's machine also has the world: the heated bed, the motion
- * and its drivers, the docks, the feeders (below); what passes between the
- * boards is src/emu/u1world.js.
+ * The boards also have their motors with the drivers (below; the head's and
+ * the bed's walls: kiln_u1_motion.h). The printer around them (docks, coils'
+ * gap, feeders, heaters, the top cover) is src/emu/u1world.js, the same as
+ * around Klipper's MCU code in WebAssembly (mcu/board/sim_u1.c): it reads
+ * the outputs and the motors' places, and sets the inputs.
  *
  * This file may be distributed under the terms of the GNU GPL v2 or later.
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -58,6 +60,7 @@
 #include "system/runstate.h"
 #include "chardev/char-fe.h"
 #include "kiln_common.h"
+#include "kiln_u1_motion.h"
 
 #define FLASH_BASE      0x08000000
 #define SRAM_BASE       0x20000000
@@ -134,6 +137,8 @@ static uint64_t periph_read(void *opaque, hwaddr off, unsigned size)
     return store_get(a & ~3ULL) >> ((a & 3) * 8);
 }
 
+static void pwm_changed(hwaddr a);
+
 static void periph_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     hwaddr a = PERIPH_BASE + off;
@@ -145,6 +150,7 @@ static void periph_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         uint32_t v = store_get(a & ~3ULL);
         store_set(a & ~3ULL, (v & ~mask) | ((val << ((a & 3) * 8)) & mask));
     }
+    pwm_changed(a & ~3ULL);
 }
 
 static const MemoryRegionOps periph_ops = {
@@ -272,9 +278,6 @@ static int pin_level(int port, int pin)
     return 0;
 }
 
-static void heaters_advance(void);
-static void feeders_advance(void);
-static void fans_advance(void);
 static void motion_gpio(int port, uint32_t old_odr);
 
 /* Pins whose level changes don't go out as events (the step pins: the
@@ -307,8 +310,6 @@ static uint64_t gpio_read(void *opaque, hwaddr off, unsigned size)
         return g->cr[off / 4];
     case 0x08: {
         uint32_t v = 0;
-        feeders_advance(); /* the tachometers as of now */
-        fans_advance();
         for (int pin = 0; pin < 16; pin++) {
             v |= (uint32_t)pin_level(port, pin) << pin;
         }
@@ -325,8 +326,6 @@ static void gpio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     int port = (uintptr_t)opaque;
     GpioPort *g = &gpio[port];
     uint32_t old_odr = g->odr, old_cr[2] = { g->cr[0], g->cr[1] };
-    heaters_advance(); /* the heaters up to now on the outputs as they were */
-    feeders_advance(); /* and the feeders' motors */
     switch (off) {
     case 0x00: case 0x04:
         g->cr[off / 4] = val;
@@ -1424,7 +1423,7 @@ static const MemoryRegionOps iwdg_ops = {
 
 /****************************************************************
  * Analog inputs: what the ADC reads on each pin. Until the world
- * drives them (heaters, docks), every pin reads a 100k NTC with a
+ * (src/emu/u1world.js) drives them, every pin reads a 100k NTC with a
  * 4.7k pull-up at 25 C.
  ****************************************************************/
 
@@ -1432,96 +1431,6 @@ static const MemoryRegionOps iwdg_ops = {
 #define ADC2_BASE 0x40012800
 #define ANALOG_IDLE 3911
 static uint16_t analog_level[NPORTS][16];
-/*
- * The top cover (Snapmaker's "purifier", its [purifier] section): the
- * main board senses it on PA7 (power_det_pin, present below 0.88 of
- * 3.3 V). The page puts it on or takes it off (IN_VALUE unit 3 index 0);
- * it stays over a reset, as the cover stays on the printer.
- */
-#define HAT_DET_PORT  0
-#define HAT_DET_PIN   7
-#define HAT_DET_LEVEL 1490      /* 1.2 V: its divider with the cover on */
-static bool hat_present;
-
-/*
- * The heaters: a heater in a block (C1) that loses heat to the air (L)
- * and warms the thermistor (C2) through G, as kiln_flsun.c's. The main
- * board has the bed (PE9, thermistor PC2), the toolhead its hotend (PB5,
- * thermistor PA2); NTC 100k beta 3950 to 3.3 V through 4.7k. The figures
- * are the T1's, but the hotend's power and loss: Snapmaker's config holds
- * a docked head at half power (idle_hold_max_power: 0.5) and heats it to
- * print temperature there, so half power must hold well above 205 C
- * (70 W, 0.16 W/K: about 244 C; the T1's 60 W, 0.189 W/K stopped near
- * 190 C and klippy's verify_heater shut the printer down). The cavity
- * sensor (PC0) follows the bed a tenth of the way above the room.
- */
-#define AMBIENT_C 25.0
-typedef struct {
-    int heater_port, heater_pin, sensor_port, sensor_pin;
-    double power, c_block, c_sensor, g, loss;
-    double block, temp;
-    int64_t t_last;
-} Heater;
-static Heater heater;           /* this board's: the bed or the hotend */
-static const Heater bed_heater = { 4, 9, 2, 2, 300.0, 600.0, 60.0, 20.0, 2.4 };
-static const Heater hotend_heater = { 1, 5, 0, 2, 70.0, 5.33, 2.43, 0.526, 0.16 };
-#define CAVITY_PORT 2
-#define CAVITY_PIN  0
-
-static bool heater_on(Heater *h)
-{
-    return pin_mode(h->heater_port, h->heater_pin) == 1
-        && ((gpio[h->heater_port].odr >> h->heater_pin) & 1);
-}
-
-static void heaters_advance(void)
-{
-    Heater *h = &heater;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    if (!h->power || now <= h->t_last) {
-        return;
-    }
-    double dt = (now - h->t_last) * 1e-9;
-    double p = heater_on(h) ? h->power : 0.0;
-    int n = MAX(1, (int)ceil(dt / 0.05));
-    double h1 = dt / n;
-    for (int i = 0; i < n; i++) {
-        double flow = h->g * (h->block - h->temp);
-        h->block += h1 * (p - flow - h->loss * (h->block - AMBIENT_C)) / h->c_block;
-        h->temp += h1 * flow / h->c_sensor;
-    }
-    h->t_last = now;
-}
-
-static uint32_t ntc_level(double temp)
-{
-    double r = 100000.0 * exp(3950.0 * (1.0 / (temp + 273.15) - 1.0 / 298.15));
-    double v = r / (r + 4700.0);
-    return (uint32_t)lround(CLAMP(v, 0.0, 1.0) * 4095.0);
-}
-
-static void heaters_init(const Heater *h)
-{
-    heater = *h;
-    heater.block = heater.temp = AMBIENT_C;
-    heater.t_last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-}
-
-static uint32_t analog_now(int port, int pin)
-{
-    if (heater.power && port == heater.sensor_port && pin == heater.sensor_pin) {
-        heaters_advance();
-        return ntc_level(heater.temp);
-    }
-    if (board == &board_main && port == CAVITY_PORT && pin == CAVITY_PIN) {
-        heaters_advance();
-        return ntc_level(AMBIENT_C + (heater.block - AMBIENT_C) * 0.1);
-    }
-    if (board == &board_main && port == HAT_DET_PORT && pin == HAT_DET_PIN) {
-        return hat_present ? HAT_DET_LEVEL : ANALOG_IDLE;
-    }
-    return analog_level[port][pin];
-}
 
 /* The chip's temperature sensor (ADC channel 16) at 35 C: V25 1.43 V,
  * 4.3 mV/C falling, of 3.3 V */
@@ -1559,11 +1468,11 @@ static void adc_done(void *opaque)
     unsigned ch = a->reg[A_SQR3 / 4] & 0x1f;
     uint32_t v = 0;
     if (ch < 8) {             /* PA0-PA7 */
-        v = analog_now(0, ch);
+        v = analog_level[0][ch];
     } else if (ch < 10) {     /* PB0-PB1 */
-        v = analog_now(1, ch - 8);
+        v = analog_level[1][ch - 8];
     } else if (ch < 16) {     /* PC0-PC5 */
-        v = analog_now(2, ch - 10);
+        v = analog_level[2][ch - 10];
     } else if (ch == 16) {    /* the temperature sensor */
         v = chip_temp_level();
     } else if (ch == 17) {    /* Vrefint, 1.2 V */
@@ -1939,143 +1848,56 @@ static void tmc_uart_gpio(int port, uint32_t old_odr)
  * drives for a positive move (lava/printer.cfg: dir_pin !PC12, PB3, PE8).
  * A step edge (rising; both with DEDGE) with the drivers enabled (PB2
  * low) and the driver's TOFF set moves its motor one microstep of the
- * driver's MRES (200 full steps a turn). The head can't pass the frame's
- * walls, nor the bed its bottom (Z 275). A step past one stretches the
- * belt (it still counts, up to COMPLIANCE) and that motor's driver senses
- * the stall, as sensorless homing uses it; a step past that slips (the
- * belt skips, the motor stays put). Without the stretch every touch of a
- * wall lost the steps klippy takes to stop, each next touch triggered
- * that much later, and Snapmaker's homing (three touches within 0.01 mm)
- * never passed. Motor A alone moves the
- * head along x = y, B alone along x = -y (Snapmaker's
- * homing_precise_corexy runs each motor alone into the corner), both
- * together along an axis. A's (stepper_x's) and B's (stepper_y's) DIAG0
+ * driver's MRES. Where that puts the head and the bed, and the walls they
+ * stall at, is kiln_u1_motion.h.
+ * A's (stepper_x's) and B's (stepper_y's) DIAG0
  * lines are active low (^!PC10, ^!PC14), Z's DIAG high (^PC15).
  ****************************************************************/
-
-#define X_MIN_WALL   0.0
-#define X_MAX_WALL   274.0      /* position_max 271 */
-#define Y_MIN_WALL   0.0
-#define Y_MAX_WALL   338.0      /* position_max 335 */
-#define Z_BOTTOM     275.0
-#define Z_TOP        -1.0       /* the bed pressed into the nozzle */
-#define WALL_EPS     1e-6
-#define COMPLIANCE   0.5        /* mm the belt (or the bed's frame) gives */
-
-/*
- * The bed's surface, where Z 0 is the build plate's top: the plate (a
- * spring steel PEI sheet) lies on the heated bed, which has a round hole
- * near its back left corner for the tools' XYZ offset calibration
- * (lava/xyz_offset_calibration.cfg: XYZ_OFFSET_CALIBRATE probes the hole's
- * floor at (13, 233.5), then its wall in +-Y from 6 mm out and fits a
- * circle; _DETECT_PLATE takes the plate for gone when the hole reads more
- * than 1.1 mm under the bed next to it). The page takes the plate off or
- * puts it back (IN_VALUE unit 3 index 1); it stays over a reset. The
- * plate's thickness and the hole's size are guesses that fit those
- * macros, not measured.
- */
-#define PLATE_T      1.0        /* mm: the plate */
-#define HOLE_X       13.0
-#define HOLE_Y       234.5
-#define HOLE_R       7.5
-#define HOLE_D       2.0        /* mm: its floor under the bed's top */
-static bool plate_off;
-
-/* The surface's height under (x, y) (mm, the plate's top 0) */
-static double bed_surface(double x, double y)
-{
-    if (!plate_off) {
-        return 0.0;
-    }
-    return hypot(x - HOLE_X, y - HOLE_Y) < HOLE_R ? -PLATE_T - HOLE_D : -PLATE_T;
-}
-
-/* How far a point at the nozzle (x, y, z over the plate's top) is from the
- * nearest metal under it (mm): the plate's top, or with the plate off the
- * bed's, the hole's floor, its wall or its rim */
-static double bed_gap(double x, double y, double z)
-{
-    if (!plate_off) {
-        return z;
-    }
-    double r = hypot(x - HOLE_X, y - HOLE_Y), top = z + PLATE_T;
-    if (r >= HOLE_R) {
-        return top;
-    }
-    double floor_gap = top + HOLE_D, side = HOLE_R - r;
-    double edge = top > 0 ? hypot(side, top) : side;
-    return MIN(floor_gap, edge);
-}
 
 typedef struct {
     char name;
     int step_port, step_pin, dir_port, dir_pin;
     int fwd_level;              /* the dir level of a positive move */
-    double rotation_distance;   /* mm a motor turn (Z: through 3:1) */
-    double pos;                 /* mm, as Klipper counts the stepper */
     uint64_t steps;
 } U1Axis;
 
-enum { MOT_A, MOT_B, MOT_Z, MOTORS };
-static U1Axis motors[MOTORS] = {
-    { 'a', 2, 11, 2, 12, 0, 40.0 },         /* stepper_x: PC11, !PC12 */
-    { 'b', 3, 2, 1, 3, 1, 40.0 },           /* stepper_y: PD2, PB3 */
-    { 'z', 4, 7, 4, 8, 1, 8.0 / 3.0 },      /* stepper_z: PE7, PE8 */
+static U1Axis motors[U1_MOTORS] = {
+    { 'a', 2, 11, 2, 12, 0 },   /* stepper_x: PC11, !PC12 */
+    { 'b', 3, 2, 1, 3, 1 },     /* stepper_y: PD2, PB3 */
+    { 'z', 4, 7, 4, 8, 1 },     /* stepper_z: PE7, PE8 */
 };
 #define EN_PORT 1
 #define EN_PIN  2               /* !PB2, all three */
 static uint32_t step_pins[NPORTS];
-static bool stalled[MOTORS];
 static QEMUTimer *motion_timer;
-
-static double head_x(void)
-{
-    return (motors[MOT_A].pos + motors[MOT_B].pos) / 2;
-}
-
-static double head_y(void)
-{
-    return (motors[MOT_A].pos - motors[MOT_B].pos) / 2;
-}
 
 /* A driver's step settings: microsteps, step on both edges, on */
 static void motor_driver(int m, unsigned *usteps, bool *dedge, bool *on)
 {
-    uint32_t chop = m == MOT_Z ? tmcu.reg[0x6c]
-        : (m == MOT_A ? tmc_x.reg[0x6c] : tmc_y.reg[0x6c]);
+    uint32_t chop = m == U1_Z ? tmcu.reg[0x6c]
+        : (m == U1_A ? tmc_x.reg[0x6c] : tmc_y.reg[0x6c]);
     unsigned mres = (chop >> 24) & 0xf;
     *usteps = 256 >> MIN(mres, 8u);
-    if (m == MOT_Z && !((tmcu.reg[0x00] >> 7) & 1)) {
+    if (m == U1_Z && !((tmcu.reg[0x00] >> 7) & 1)) {
         *usteps = 8;            /* no mstep_reg_select: the MS pins */
     }
     *dedge = (chop >> 29) & 1;
     *on = (chop & 0xf) != 0;
 }
 
-static void docks_update(void);
-
 static void motion_inputs(void)
 {
-    docks_update();
-    gpio_set_input(2, 10, !stalled[MOT_A]); /* PC10, active low */
-    gpio_set_input(2, 14, !stalled[MOT_B]); /* PC14, active low */
-    gpio_set_input(2, 15, stalled[MOT_Z]);  /* PC15, active high */
+    gpio_set_input(2, 10, !u1_stalled[U1_A]); /* PC10, active low */
+    gpio_set_input(2, 14, !u1_stalled[U1_B]); /* PC14, active low */
+    gpio_set_input(2, 15, u1_stalled[U1_Z]);  /* PC15, active high */
 }
 
-/* Whether the head (or the bed) may be at a motor position: inside the
- * walls, or `give` (mm) past them */
-static bool motion_allowed(int m, double pos, double give)
+/* Where the head and the bed are (mm), for the world and the page's 3D view */
+static void motion_publish(void)
 {
-    double e = WALL_EPS + give;
-    if (m == MOT_Z) {
-        return pos <= Z_BOTTOM + e
-            && pos >= bed_surface(head_x(), head_y()) + Z_TOP - e;
-    }
-    double a = m == MOT_A ? pos : motors[MOT_A].pos;
-    double b = m == MOT_B ? pos : motors[MOT_B].pos;
-    double x = (a + b) / 2, y = (a - b) / 2;
-    return x >= X_MIN_WALL - e && x <= X_MAX_WALL + e
-        && y >= Y_MIN_WALL - e && y <= Y_MAX_WALL + e;
+    kiln_publish_angle(0, u1_x());
+    kiln_publish_angle(1, u1_y());
+    kiln_publish_angle(2, u1_pos[U1_Z]);
 }
 
 static void motion_steps(int port, uint32_t old_odr)
@@ -2086,7 +1908,7 @@ static void motion_steps(int port, uint32_t old_odr)
     }
     bool moved = false;
     bool enabled = !pin_level(EN_PORT, EN_PIN);
-    for (int m = 0; m < MOTORS; m++) {
+    for (int m = 0; m < U1_MOTORS; m++) {
         U1Axis *a = &motors[m];
         if (a->step_port != port || !((changed >> a->step_pin) & 1)
             || pin_mode(port, a->step_pin) != 1) {
@@ -2099,179 +1921,57 @@ static void motion_steps(int port, uint32_t old_odr)
         if ((!rising && !dedge) || !enabled || !on) {
             continue;
         }
-        double mm = a->rotation_distance / (200.0 * usteps);
+        double mm = u1_step_mm(m, usteps);
         int dir = pin_level(a->dir_port, a->dir_pin);
-        double to = a->pos + (dir == a->fwd_level ? mm : -mm);
-        bool stall = !motion_allowed(m, to, 0.);
-        if (stall != stalled[m]) {
+        bool was = u1_stalled[m];
+        bool stepped = u1_step(m, dir == a->fwd_level ? mm : -mm);
+        if (u1_stalled[m] != was) {
             qemu_log("kiln-u1: motor %c %s at x %.4f y %.4f z %.4f\n", a->name,
-                     stall ? "stalls" : "runs", head_x(), head_y(), motors[MOT_Z].pos);
-            stalled[m] = stall;
+                     was ? "runs" : "stalls", u1_x(), u1_y(), u1_pos[U1_Z]);
             moved = true;
         }
-        if (!motion_allowed(m, to, COMPLIANCE)) {
+        if (!stepped) {
             continue;           /* the belt skips: the motor stays put */
         }
-        a->pos = to;
         a->steps++;
         moved = true;
         /* MSCNT, the driver's place in the sine table: up with the dir
          * pin low (Klipper checks it against its step count) */
-        uint32_t *mscnt = m == MOT_Z ? &tmcu.reg[0x6a]
-            : (m == MOT_A ? &tmc_x.reg[0x6a] : &tmc_y.reg[0x6a]);
+        uint32_t *mscnt = m == U1_Z ? &tmcu.reg[0x6a]
+            : (m == U1_A ? &tmc_x.reg[0x6a] : &tmc_y.reg[0x6a]);
         *mscnt = (*mscnt + (dir ? -1 : 1) * (int)(256 / usteps)) & 1023;
     }
     if (moved) {
         motion_inputs();
-        /* the page's 3D view: the head and the bed (mm) in the bridge */
-        kiln_publish_angle(0, head_x());
-        kiln_publish_angle(1, head_y());
-        kiln_publish_angle(2, motors[MOT_Z].pos);
+        motion_publish();
     }
 }
 
 /* Once a second, when anything moved: where the head and the bed are */
 static void motion_report(void *opaque)
 {
-    static uint64_t logged[MOTORS];
+    static uint64_t logged[U1_MOTORS];
     bool moved = false;
-    for (int m = 0; m < MOTORS; m++) {
+    for (int m = 0; m < U1_MOTORS; m++) {
         moved |= motors[m].steps != logged[m];
         logged[m] = motors[m].steps;
     }
     if (moved) {
         qemu_log("kiln-u1: at x %.4f y %.4f z %.4f (a %.4f b %.4f)\n",
-                 head_x(), head_y(), motors[MOT_Z].pos,
-                 motors[MOT_A].pos, motors[MOT_B].pos);
+                 u1_x(), u1_y(), u1_pos[U1_Z], u1_pos[U1_A], u1_pos[U1_B]);
     }
-    /* where the head and the bed are from power on, before a move */
-    kiln_publish_angle(0, head_x());
-    kiln_publish_angle(1, head_y());
-    kiln_publish_angle(2, motors[MOT_Z].pos);
-    fans_advance();
     timer_mod(motion_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND);
 }
 
-/* Power on: the head mid-bed, the bed 75 mm above its bottom. They keep
- * their places over a reset, as on the printer. */
+/* (they keep their places over a reset, as on the printer) */
 static void motion_init(void)
 {
-    double x = 135.0, y = 160.0;
-    motors[MOT_A].pos = x + y;
-    motors[MOT_B].pos = x - y;
-    motors[MOT_Z].pos = Z_BOTTOM - 75.0;
-    for (int m = 0; m < MOTORS; m++) {
+    for (int m = 0; m < U1_MOTORS; m++) {
         step_pins[motors[m].step_port] |= 1u << motors[m].step_pin;
         quiet_pins[motors[m].step_port] |= 1u << motors[m].step_pin;
     }
-    memset(stalled, 0, sizeof(stalled));
     motion_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, motion_report, NULL);
     timer_mod(motion_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND);
-}
-
-/****************************************************************
- * The four docks (the tool changer)
- *
- * Each head sits in its dock at the back (lava/printer.cfg
- * xy_park_position, y 332.2) or rides the carriage. Snapmaker's pick:
- * into the dock's row at the head's x, then horizontal_move_x (10 mm)
- * toward extruder_grab_dir latches the head to the carriage, 1.5 mm back,
- * out of the row. Its park: in latched, back to the dock's x (unlatched),
- * out. So in the row, the carriage's offset from the dock toward the grab
- * side says latched (past half the move) or not, and leaving the row
- * takes the head along only when latched.
- *
- * The sensors (analog halls, buttons in Klipper's park_detector): the
- * dock's park sensor on the main board (PB0, PC4, PC5, PB1: low with the
- * head in the dock), and on the head its active sensor (PB1: latched to
- * the carriage) and grab_valid (PA3: riding the carriage, out of the
- * dock). The head's two go to the host as EV_TOOL events (unit: the head,
- * value: bit 0 active, bit 1 grab_valid), which hands them to that
- * head's board as analog inputs (the page's world, src/emu/u1world.js).
- ****************************************************************/
-
-#define EV_TOOL       10
-#define EV_GAP        11        /* unit: the head, value: the gap (um) */
-#define GAP_NONE_UM   100000
-#define GAP_STEP_UM   5
-#define HEADS         4
-#define DOCK_Y        332.2
-#define DOCK_ROW      2.0       /* in the row: y within this of DOCK_Y */
-#define DOCK_REACH    13.0      /* the dock's x reach, each side */
-#define GRAB_MOVE     10.0      /* horizontal_move_x */
-#define LEVEL_PRESSED 0         /* a hall at its magnet: 0 ohm */
-
-typedef struct {
-    double x;                   /* the dock's x */
-    int grab_dir;               /* +1: the grab moves toward +x */
-    int park_port, park_pin;    /* the dock's sensor on the main board */
-    bool carried;               /* riding the carriage */
-    bool latched;               /* latched to the carriage (in the row) */
-    uint32_t sent;              /* the head's sensors as last published */
-    int32_t gap_sent;
-} Dock;
-static Dock docks[HEADS] = {
-    { 35.0, +1, 1, 0 },
-    { 102.7, -1, 2, 4 },
-    { 170.2, -1, 2, 5 },
-    { 237.7, -1, 1, 1 },
-};
-
-static bool dock_in_row(int i, double x, double y)
-{
-    return y >= DOCK_Y - DOCK_ROW && fabs(x - docks[i].x) <= DOCK_REACH;
-}
-
-static void docks_update(void)
-{
-    double x = head_x(), y = head_y();
-    double under = bed_gap(x, y, motors[MOT_Z].pos);
-    int riding = -1;
-    for (int i = 0; i < HEADS; i++) {
-        if (docks[i].carried) {
-            riding = i;
-        }
-    }
-    for (int i = 0; i < HEADS; i++) {
-        Dock *d = &docks[i];
-        bool row = dock_in_row(i, x, y);
-        if (row && (riding < 0 || riding == i)) {
-            bool latch = (x - d->x) * d->grab_dir >= GRAB_MOVE / 2;
-            if (latch != d->latched) {
-                qemu_log("kiln-u1: head %d %s at x %.3f y %.3f\n", i,
-                         latch ? "latched" : "unlatched", x, y);
-            }
-            d->latched = latch;
-        } else if (!row && d->latched != d->carried) {
-            d->carried = d->latched;   /* out of the row: with the carriage or not */
-            qemu_log("kiln-u1: head %d %s\n", i, d->carried ? "picked" : "parked");
-        }
-        bool in_dock = !d->carried || row;
-        analog_level[d->park_port][d->park_pin] = in_dock ? LEVEL_PRESSED : ANALOG_IDLE;
-        uint32_t v = (d->latched || d->carried ? 1 : 0) | (d->carried && !row ? 2 : 0);
-        if (v != d->sent) {
-            d->sent = v;
-            kiln_event(EV_TOOL, i, 0, v);
-        }
-        /* the gap under its nozzle (um): from a picked head's nozzle to
-         * the nearest metal of the bed (bed_gap); a parked head sees none */
-        int32_t gap = d->carried && !row ? (int32_t)lround(MAX(under, 0.0) * 1000)
-            : GAP_NONE_UM;
-        if (abs(gap - d->gap_sent) >= GAP_STEP_UM || (gap != d->gap_sent && gap < 1000)) {
-            d->gap_sent = gap;
-            kiln_event(EV_GAP, i, 0, (uint32_t)gap);
-        }
-    }
-}
-
-/* At reset, the heads' sensors go out again (the host may be new) */
-static void docks_reset(void)
-{
-    for (int i = 0; i < HEADS; i++) {
-        docks[i].sent = ~0u;
-        docks[i].gap_sent = INT32_MIN / 2;
-    }
-    docks_update();
 }
 
 /****************************************************************
@@ -2279,29 +1979,19 @@ static void docks_reset(void)
  * src/stm32/inductance_coil.c, freq_cal_mode 1): TMR2 counts the coil's
  * oscillation on PA0, 200 at a time (its PR); each overflow makes TMR5
  * (counting the core clock, reset by TMR2's trigger) capture the ticks it
- * took into C1DT and raise its interrupt. The coil's frequency rises as
- * the bed nears: 1.45 MHz far off, + 20 kHz e^(-gap / 0.1 mm), so
- * Klipper's 300 Hz trigger falls ~0.4 mm over the bed. The gap comes
- * from the main board through the host (IN_VALUE unit 0 index 0, um).
+ * took into C1DT and raise its interrupt. The coil's frequency over what
+ * is under it comes from the world (IN_VALUE unit 0 index 0, 0.01 Hz).
  ****************************************************************/
 
 #define TMR2_BASE   0x40000000
 #define TMR5_BASE   0x40000c00
 #define TMR5_IRQ    50
-#define COIL_F0     1450000.0
-#define COIL_RISE   20000.0
-#define COIL_DECAY  0.1         /* mm */
 
 static uint32_t t5[0x54 / 4];
 static MemoryRegion tmr5_mr;
 static QEMUTimer *coil_timer;
 static qemu_irq tmr5_irq;
-static double coil_gap = 100.0; /* mm: no bed in reach */
-
-static double coil_freq(void)
-{
-    return COIL_F0 + COIL_RISE * exp(-MAX(coil_gap, 0.0) / COIL_DECAY);
-}
+static double coil_hz = 1450000.0; /* no bed in reach */
 
 static unsigned coil_pulses(void)
 {
@@ -2322,14 +2012,14 @@ static void coil_arm(void)
         return;
     }
     if (!timer_pending(coil_timer)) {
-        int64_t ns = (int64_t)(coil_pulses() / coil_freq() * 1e9);
+        int64_t ns = (int64_t)(coil_pulses() / coil_hz * 1e9);
         timer_mod(coil_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
     }
 }
 
 static void coil_fire(void *opaque)
 {
-    t5[0x34 / 4] = (uint32_t)lround((double)cpu_hz * coil_pulses() / coil_freq());
+    t5[0x34 / 4] = (uint32_t)lround((double)cpu_hz * coil_pulses() / coil_hz);
     t5[0x10 / 4] |= 2;          /* C1IF */
     tmr5_update_irq();
     coil_arm();
@@ -2369,38 +2059,19 @@ static void coil_reset(void)
     }
 }
 
-static void feeder_host(int unit, int index, uint32_t value);
-
 static void host_value(int unit, int index, uint32_t value)
 {
     if (board == &board_head && unit == 0 && index == 0) {
-        coil_gap = (int32_t)value / 1000.0;
-    } else if (board == &board_main && unit == 3 && index == 0) {
-        if (hat_present != !!value) {
-            qemu_log("kiln-u1: top cover %s\n", value ? "on" : "off");
-        }
-        hat_present = !!value;
+        coil_hz = MAX(value, 1u) / 100.0;
     } else if (board == &board_main && unit == 3 && index == 1) {
-        if (plate_off != !value) {
-            qemu_log("kiln-u1: build plate %s\n", value ? "on" : "off");
-            plate_off = !value;
-            docks_update();
-        }
-    } else if (board == &board_main) {
-        feeder_host(unit, index, value);
+        u1_bed_top = (int32_t)value / 1000.0;   /* um */
     }
 }
 
 /****************************************************************
- * The toolhead's extruder and its filament motion sensor
- *
- * The extruder (step PA8, dir PA9, enable !PB2; the head's TMC2209 sets
- * the microsteps; rotation_distance 4.95, 200 full steps a turn) moves the
- * filament. Snapmaker's "filament_motion_sensor" on PA1 is a presence
- * switch read as an analog button (0-1504 ohm = filament there) with a
- * runout timer behind it: it stays pressed while filament is loaded.
- * Filament is always loaded for now; the counted travel is for runout
- * and the feeders later.
+ * The toolhead's extruder (step PA8, dir PA9, enable !PB2; the head's
+ * TMC2209 sets the microsteps; rotation_distance 4.95, 200 full steps a
+ * turn): how much filament it has moved goes to the world.
  ****************************************************************/
 
 #define EXT_STEP_PORT 0
@@ -2410,22 +2081,10 @@ static void host_value(int unit, int index, uint32_t value)
 #define EXT_EN_PORT   1
 #define EXT_EN_PIN    2
 #define EXT_MM_TURN   4.95
-#define FIL_SW_PORT   0
-#define FIL_SW_PIN    1
-
-#define EV_FILAMENT   12        /* unit: the lane, value: bit 0 at the head's switch */
-#define EV_EXTRUDE    13        /* from a head: filament its extruder moved (um, int32) */
 
 static double filament_mm;      /* moved through the extruder */
-static double filament_unsent;  /* not yet in an EV_EXTRUDE */
 static uint64_t ext_steps;
 static long filament_logged;
-static bool filament_loaded = true;
-
-static void filament_switch_update(void)
-{
-    analog_level[FIL_SW_PORT][FIL_SW_PIN] = filament_loaded ? LEVEL_PRESSED : ANALOG_IDLE;
-}
 
 static void head_steps(int port, uint32_t old_odr)
 {
@@ -2444,13 +2103,7 @@ static void head_steps(int port, uint32_t old_odr)
     int dir = pin_level(EXT_DIR_PORT, EXT_DIR_PIN);
     double mm = (dir ? 1 : -1) * EXT_MM_TURN / (200.0 * usteps);
     filament_mm += mm;
-    kiln_publish_angle(0, filament_mm);  /* mm, for the page's 3D view */
-    filament_unsent += mm;
-    if (fabs(filament_unsent) >= 0.05) {
-        long um = lround(filament_unsent * 1000);
-        kiln_event(EV_EXTRUDE, 0, 0, (uint32_t)(int32_t)um);
-        filament_unsent -= um / 1000.0;
-    }
+    kiln_publish_angle(0, filament_mm);  /* mm */
     ext_steps++;
     /* MSCNT: up with the dir pin low, as above */
     tmcu.reg[0x6a] = (tmcu.reg[0x6a] + (dir ? -1 : 1) * (int)(256 / usteps)) & 1023;
@@ -2463,292 +2116,21 @@ static void head_steps(int port, uint32_t old_odr)
 }
 
 /****************************************************************
- * The feeders (main board)
- *
- * Two feeders, left and right, each with two lanes. One DC motor per
- * feeder drives a swing gear: turning one way (PWM on its A pin) it
- * feeds lane 1, the other way (B pin) lane 2. A hall tachometer counts
- * the motor's turns (one pulse a turn); two wheels on each lane count
- * the filament going by (6 pulses a turn of 31.4 mm); an analog port
- * sensor sees the filament in the lane's inlet, and reads high when the
- * module is not there at all. Klipper's counter counts both edges.
- *
- * Each lane's filament is its tip, in mm from the port: the head's
- * filament switch at PATH_SWITCH, the extruder's gears at PATH_GEARS.
- * The motor pushes the tip up to the gears; past them, only the head's
- * extruder moves it (its EV_EXTRUDE records, through the host), and what
- * goes past the nozzle melts (the tip stays there, the wheels turn). The
- * tip at the switch goes to the head as EV_FILAMENT.
- *
- * A lane's filament also has a tail once its spool runs out: the end
- * goes past the port sensor, then the switch, then the gears, and when
- * it goes past the nozzle the lane is empty.
- *
- * The host loads lanes with IN_VALUE unit 2 (index the lane; value 0
- * none, 1 put in at the port, 2 loaded to the nozzle, 3 the spool runs
- * out: its end at the port now) and moves them with unit 1 (index the
- * head, value the um its extruder moved).
- * Lanes are numbered by extruder: e0 is the left feeder's lane 2.
+ * The main board's hardware PWM: the top cover's fans on TIM1's channels
+ * 1 and 2 (PA8, PA9). A new duty goes out as an event, 0-255.
  ****************************************************************/
 
-#define PATH_SWITCH   1000.0
-#define PATH_GEARS    1002.0
-#define PATH_NOZZLE   1060.0
-#define FEED_RPM_MAX  5000.0
-#define FEED_TAU      0.03      /* the motor's spin-up, s */
-#define FEED_RATIO    33.0      /* motor turns per wheel turn */
-#define WHEEL_MM      31.4159
-#define WHEEL_EDGES   12.0
-#define PORT_FILAMENT 205       /* 0.05 of full scale: filament there */
-#define PORT_EMPTY    2048      /* 0.5: the module, no filament */
-
-typedef struct {
-    uint8_t adc_pin;            /* on port A */
-    uint8_t wa_port, wa_pin, wb_port, wb_pin;
-    uint8_t feeder, dir;        /* dir 1: the A pin, 2: the B pin */
-    bool present;
-    double tip;
-    double tail;                /* the filament's end; NO_TAIL: on the spool */
-    double wheel;               /* mm the wheels have turned, either way */
-    int sent;
-} Lane;
-
-static Lane lanes[4] = {
-    { 2, 3, 1, 3, 0, 0, 2 },    /* e0: left lane 2, PA2, wheels PD1 PD0 */
-    { 3, 4, 5, 4, 6, 0, 1 },    /* e1: left lane 1, PA3, wheels PE5 PE6 */
-    { 1, 3, 12, 3, 13, 1, 1 },  /* e2: right lane 1, PA1, wheels PD12 PD13 */
-    { 0, 3, 9, 3, 8, 1, 2 },    /* e3: right lane 2, PA0, wheels PD9 PD8 */
-};
-
-typedef struct {
-    uint8_t a_port, a_pin, b_port, b_pin, tach_port, tach_pin;
-    double rpm;                 /* + feeding lane 1 */
-    double turns;               /* either way, for the tachometer */
-} Feeder;
-
-static Feeder feeders[2] = {
-    { 3, 7, 3, 6, 3, 15 },      /* left: PD7 PD6, tachometer PD15 */
-    { 3, 5, 3, 4, 3, 14 },      /* right: PD5 PD4, tachometer PD14 */
-};
-
-static int64_t feed_t_last;
-
-#define NO_TAIL (-1e9)
-
-static bool lane_at(const Lane *ln, double where)
-{
-    return ln->present && ln->tip >= where && ln->tail < where;
-}
-
-static int out_level(int port, int pin)
-{
-    return pin_mode(port, pin) == 1 && ((gpio[port].odr >> pin) & 1);
-}
-
-static void lane_update(int l)
-{
-    Lane *ln = &lanes[l];
-    analog_level[0][ln->adc_pin] = lane_at(ln, 0) ? PORT_FILAMENT : PORT_EMPTY;
-    int at = lane_at(ln, PATH_SWITCH);
-    if (at != ln->sent) {
-        ln->sent = at;
-        kiln_event(EV_FILAMENT, l, 0, at);
-        qemu_log("kiln-u1: lane %d %s the switch (tip %.1f mm)\n", l,
-                 at ? "at" : "clear of", ln->tip);
-    }
-}
-
-static void lane_move(int l, double mm)
-{
-    Lane *ln = &lanes[l];
-    if (mm == 0) {
-        return;
-    }
-    ln->tip = MIN(ln->tip + mm, PATH_NOZZLE); /* past the nozzle it melts */
-    if (ln->tail != NO_TAIL) {
-        ln->tail += mm;
-        if (ln->tail >= PATH_NOZZLE) {
-            ln->present = false;    /* all of it gone */
-            ln->tip = -1;
-            ln->tail = NO_TAIL;
-            qemu_log("kiln-u1: lane %d ran out\n", l);
-        }
-    }
-    if (lane_at(ln, 0)) {
-        ln->wheel += fabs(mm);      /* the wheels sit just past the port */
-    }
-    double edges = ln->wheel * WHEEL_EDGES / WHEEL_MM;
-    gpio_set_input(ln->wa_port, ln->wa_pin, (long)floor(edges) & 1);
-    gpio_set_input(ln->wb_port, ln->wb_pin, (long)floor(edges + 0.5) & 1);
-    lane_update(l);
-}
-
-static void feeders_advance(void)
-{
-    if (board != &board_main) {
-        return;
-    }
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    double dt = (now - feed_t_last) / 1e9;
-    if (dt <= 0) {
-        return;
-    }
-    feed_t_last = now;
-    for (int f = 0; f < 2; f++) {
-        Feeder *m = &feeders[f];
-        int a = out_level(m->a_port, m->a_pin), b = out_level(m->b_port, m->b_pin);
-        double target = a && !b ? FEED_RPM_MAX : b && !a ? -FEED_RPM_MAX : 0;
-        if (target == 0 && fabs(m->rpm) < 1) {
-            m->rpm = 0;
-            continue;
-        }
-        double k = exp(-dt / FEED_TAU);
-        double turns = (target * dt + (m->rpm - target) * FEED_TAU * (1 - k)) / 60;
-        m->rpm = target + (m->rpm - target) * k;
-        m->turns += fabs(turns);
-        gpio_set_input(m->tach_port, m->tach_pin, (long)floor(m->turns * 2) & 1);
-        int dir = turns > 0 ? 1 : 2;
-        double mm = fabs(turns) / FEED_RATIO * WHEEL_MM;
-        for (int l = 0; l < 4; l++) {
-            Lane *ln = &lanes[l];
-            if (ln->feeder == f && ln->dir == dir && lane_at(ln, 0) && ln->tip < PATH_GEARS) {
-                lane_move(l, MIN(mm, PATH_GEARS - ln->tip));
-            }
-        }
-    }
-}
-
-static void feeder_host(int unit, int index, uint32_t value)
-{
-    if (index < 0 || index >= 4) {
-        return;
-    }
-    Lane *ln = &lanes[index];
-    feeders_advance();
-    if (unit == 1) {            /* the head's extruder, on filament in its gears */
-        if (lane_at(ln, PATH_GEARS - 0.01)) {
-            lane_move(index, (int32_t)value / 1000.0);
-        }
-    } else if (unit == 2) {
-        if (value == 3) {
-            if (ln->present && ln->tail == NO_TAIL) {
-                ln->tail = 0;
-                qemu_log("kiln-u1: lane %d: the spool ran out\n", index);
-            }
-        } else {
-            ln->present = value != 0;
-            ln->tip = value == 2 ? PATH_NOZZLE : value == 1 ? 0 : -1;
-            ln->tail = NO_TAIL;
-            qemu_log("kiln-u1: lane %d %s\n", index,
-                     value == 2 ? "loaded" : value == 1 ? "put in at the port" : "empty");
-        }
-        lane_update(index);
-    }
-}
-
-static void feeders_reset(void)
-{
-    feed_t_last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    for (int f = 0; f < 2; f++) {
-        feeders[f].rpm = 0;
-    }
-    for (int l = 0; l < 4; l++) {
-        lanes[l].sent = -1;     /* the heads hear it again */
-        lane_update(l);
-    }
-}
-
-static void feeders_init(void)
-{
-    for (int l = 0; l < 4; l++) {
-        lanes[l].present = true;
-        lanes[l].tip = PATH_NOZZLE;
-        lanes[l].tail = NO_TAIL;
-        lanes[l].sent = -1;
-    }
-    feed_t_last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    /* the machine's reset at start sends the lanes */
-}
-
-/****************************************************************
- * The top cover's fans (its [purifier]): the exhaust fan (PA8, TIM1
- * channel 1) and the inner fan (PA9, TIM1 channel 2, behind the G3 /
- * activated carbon / H12 HEPA filter), both hardware PWM, inverted (the
- * host sends 1 - speed), powered through PE15 (power_enable_pin, on while
- * either runs). The inner fan's tachometer is PA6: 2 pulses a turn,
- * Klipper's counter counts both edges. Without the cover nothing turns.
- * Each fan's speed goes to the host (EV_FAN, unit the fan, value rpm).
- ****************************************************************/
-
-#define EV_FAN        14        /* unit: 0 exhaust, 1 inner; value: rpm */
 #define TIM1_BASE     0x40012c00
-#define FAN_TAU       0.6       /* s, spin-up and run-down */
-#define FAN_EN_PORT   4
-#define FAN_EN_PIN    15
-typedef struct {
-    uint8_t pin;                /* on port A, its TIM1 channel's */
-    uint8_t ccr;                /* CCRx's offset */
-    int8_t tach_pin;            /* on port A, -1 none */
-    double rpm_max, rpm, turns;
-    uint32_t sent;
-} HatFan;
-static HatFan hat_fans[2] = {
-    { 8, 0x34, -1, 4200 },      /* exhaust */
-    { 9, 0x38, 6, 3600 },       /* inner */
-};
-static int64_t fans_t_last;
 
-static double fan_duty(HatFan *f)
+static void pwm_changed(hwaddr a)
 {
-    if (!hat_present || pin_mode(0, f->pin) != 2
-        || pin_mode(FAN_EN_PORT, FAN_EN_PIN) != 1
-        || !((gpio[FAN_EN_PORT].odr >> FAN_EN_PIN) & 1)) {
-        return 0;
+    int ch = (int)(a - (TIM1_BASE + 0x34)) / 4;
+    if (board != &board_main || a < TIM1_BASE + 0x34 || ch > 1) {
+        return;
     }
     uint32_t arr = store_get(TIM1_BASE + 0x2c) & 0xffff;
-    uint32_t ccr = store_get(TIM1_BASE + f->ccr) & 0xffff;
-    return CLAMP(1.0 - (double)ccr / (arr + 1), 0.0, 1.0);
-}
-
-static void fans_advance(void)
-{
-    if (board != &board_main) {
-        return;
-    }
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    double dt = (now - fans_t_last) / 1e9;
-    if (dt <= 0) {
-        return;
-    }
-    fans_t_last = now;
-    for (int i = 0; i < 2; i++) {
-        HatFan *f = &hat_fans[i];
-        double target = fan_duty(f) * f->rpm_max;
-        if (target == 0 && f->rpm < 1) {
-            f->rpm = 0;
-        } else {
-            double k = exp(-dt / FAN_TAU);
-            f->turns += (target * dt + (f->rpm - target) * FAN_TAU * (1 - k)) / 60;
-            f->rpm = target + (f->rpm - target) * k;
-        }
-        if (f->tach_pin >= 0) {
-            gpio_set_input(0, f->tach_pin, (long)floor(f->turns * 4) & 1);
-        }
-        uint32_t rpm = (uint32_t)lround(f->rpm);
-        if ((rpm == 0) != (f->sent == 0) || abs((int)rpm - (int)f->sent) >= 50) {
-            f->sent = rpm;
-            kiln_event(EV_FAN, i, 0, rpm);
-        }
-    }
-}
-
-static void fans_reset(void)
-{
-    fans_t_last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    for (int i = 0; i < 2; i++) {
-        hat_fans[i].rpm = 0;
-        hat_fans[i].sent = UINT32_MAX;   /* the host hears it again */
-    }
+    uint32_t ccr = store_get(a) & 0xffff;
+    kiln_event(EV_PWM, 0, 8 + ch, MIN((ccr * 255 + arr / 2) / MAX(arr, 1u), 255u));
 }
 
 /****************************************************************
@@ -2789,7 +2171,7 @@ static const MemoryRegionOps can_ops = {
 };
 
 /****************************************************************
- * The board's world: nothing yet (docs/u1-plan.md)
+ * The pins with something of the board's on them
  ****************************************************************/
 
 static bool tmc_uart_level(int port, int pin, int *level)
@@ -2847,9 +2229,6 @@ static void kiln_u1_reset(void *opaque)
     coil_reset();
     tmc2209_reset(&tmcu);
     if (board == &board_main) {
-        docks_reset();
-        feeders_reset();
-        fans_reset();
         motion_inputs();
     }
     for (int i = 0; i < 2; i++) {
@@ -2943,10 +2322,6 @@ static void kiln_u1_init(MachineState *machine, const U1Board *b)
     if (b == &board_main) {
         motion_init();
     }
-    heaters_init(b == &board_main ? &bed_heater : &hotend_heater);
-    if (b == &board_main) {
-        feeders_init();
-    }
     if (b == &board_main) {         /* Z: PB4, address 0 */
         tmcu.port = 1, tmcu.pin = 4, tmcu.addr = 0;
     } else {                        /* the extruder: PA15, address 3 */
@@ -2961,7 +2336,6 @@ static void kiln_u1_init(MachineState *machine, const U1Board *b)
         memory_region_add_subregion_overlap(sys, TMR5_BASE, &tmr5_mr, 1);
         coil_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, coil_fire, NULL);
         quiet_pins[EXT_STEP_PORT] |= 1u << EXT_STEP_PIN;
-        filament_switch_update();
     }
     memory_region_init_io(&iwdg_mr, NULL, &iwdg_ops, NULL, "u1.wdt", 0x400);
     memory_region_add_subregion_overlap(sys, IWDG_BASE, &iwdg_mr, 1);
@@ -2987,6 +2361,9 @@ static void kiln_u1_init(MachineState *machine, const U1Board *b)
     static const KilnHostHooks hooks = { .level = gpio_set_input, .analog = analog_set,
                                          .value = host_value };
     kiln_common_init(&hooks);
+    if (b == &board_main) {
+        motion_publish();       /* from power on, before a move */
+    }
     qemu_register_reset(kiln_u1_reset, NULL);
     usart_irq = qdev_get_gpio_in(dev, b->usart_irq);
     if (b == &board_main) {

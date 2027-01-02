@@ -1,6 +1,6 @@
 // A printer on Klipper's own MCU code, in a worker (klipperprinters.ts: the
-// Creator 5 Pro, the AD5X, the M1D, the FLSun T1 and V400): its boards in WebAssembly (src/mcu/wasm/,
-// WasmBoard), Kiln OS's klippy and config (the M1D: its own) (Pyodide, src/kiln/) in lockstep
+// Creator 5 Pro, the AD5X, the M1D, the U1, the FLSun T1 and V400): its boards in WebAssembly (src/mcu/wasm/,
+// WasmBoard), Kiln OS's klippy and config (the M1D, the U1: their own) (Pyodide, src/kiln/) in lockstep
 // with them, and the printer around them (world.js, ad5xworld.js: motion,
 // switches, tools or filament, probe, heaters). Everything runs on this thread, so the page
 // needs no SharedArrayBuffer (no cross-origin isolation), only JSPI for
@@ -11,7 +11,7 @@
 
 import { WasmBoard } from './wasmboard.js';
 import { setupKlippyHost } from './klippyhost.js';
-import { KLIPPER_PRINTERS, type Filaments, type HandAction, type Hands, type Spool, type World } from './klipperprinters';
+import { KLIPPER_PRINTERS, type Filaments, type HandAction, type Hands, type Spool, type U1State, type World } from './klipperprinters';
 import type { M1dPath } from './m1dfollow';
 import { DEVICES, type KlipperPrinter } from './device.ts';
 import { MoonShim } from './moonshim';
@@ -38,7 +38,7 @@ export type ToKlipper =
   | { kind: 'moon'; client: number; op: 'open' | 'send' | 'close'; text?: string }
   // one of HelixScreen's HTTP requests to Moonraker (REST, files, thumbnails)
   | { kind: 'http'; id: number; method: string; url: string; contentType: string; body: Uint8Array }
-  // a change made by hand on the Peripherals card (the M1D)
+  // a change made by hand on the Peripherals card (the M1D, the U1)
   | { kind: 'world-set'; change: Record<string, unknown> }
   // the head's last seconds (the page's motor model)
   | { kind: 'motion'; id: number; seconds: number };
@@ -52,7 +52,7 @@ export type FromKlipper =
   // the printer, every 50 ms of wall time: the head (world X, Y, Z), the
   // main board's motor angles (rad), the printer's time, the toolhead
   // board's events, the tool held, its log; the AD5X's filaments
-  | { kind: 'world'; time: number; position: number[]; angles: number[]; events: number[][]; path: number[][]; tool: number; log: string[]; filaments?: Filaments; hands?: Hands; m1d?: M1dPath }
+  | { kind: 'world'; time: number; position: number[]; angles: number[]; events: number[][]; path: number[][]; tool: number; log: string[]; filaments?: Filaments; hands?: Hands; m1d?: M1dPath; u1?: U1State }
   // Moonraker's side of a HelixScreen client: 'o' open, 'm' a frame, 'c' closed
   | { kind: 'moon'; client: number; ev: 'o' | 'm' | 'c'; text?: string }
   // its answer
@@ -69,9 +69,10 @@ let gcodes = '';
 // its heads stand), a file of its own on the disk
 const keptFile = () => `${gcodes.replace(/\/gcodes$/, '')}/.kiln-sim-world.json`;
 let world: World | null = null;
+const changesLater: Record<string, unknown>[] = []; // made by hand before it is up
 
 const post = (m: FromKlipper) => (self as unknown as Worker).postMessage(m);
-let host: { gcode(l: string): void; run(c: string): Promise<unknown>; api(m: unknown): void; setChargeHost(h: string | null): void } | null = null;
+let host: { gcode(l: string): void; run(c: string, hostname?: string): Promise<unknown>; api(m: unknown): void; setChargeHost(h: string | null): void } | null = null;
 const pending: string[] = [];
 let plate = true, setPlate: ((on: boolean) => void) | null = null;
 let hand: ((what: HandAction, tool: number, spool?: Spool) => void) | null = null;
@@ -226,6 +227,7 @@ async function start(m: Extract<ToKlipper, { kind: 'start' }>) {
     ? JSON.parse(py.FS.readFile(keptFile(), { encoding: 'utf8' })) : undefined;
   const made = await printer.world(boards.map((b) => b.board), !!m.plantModel, kept);
   const w = (world = made.world);
+  for (const c of changesLater.splice(0)) w.set?.(c);
   recentMotion = (seconds) => w.recentMotion(seconds);
   setPlate = w.setPlate ?? null;
   setPlate?.(plate);
@@ -236,7 +238,7 @@ async function start(m: Extract<ToKlipper, { kind: 'start' }>) {
     post({
       kind: 'world', time: mb.parkTime() / 1e9, position: w.position(), angles: w.angles(),
       events: w.events(), path: w.takePath(), tool: w.tool(), log: w.log.splice(0),
-      filaments: w.filaments?.(), hands: w.hands?.(), m1d: w.m1d?.(),
+      filaments: w.filaments?.(), hands: w.hands?.(), m1d: w.m1d?.(), u1: w.u1?.(),
     });
   };
   setInterval(() => { if (performance.now() - posted >= 40) postWorld(); }, 50);
@@ -282,7 +284,7 @@ async function start(m: Extract<ToKlipper, { kind: 'start' }>) {
   for (const l of pending.splice(0)) host.gcode(l);
   host.setChargeHost(chargeHost);
   post({ kind: 'stage', text: '' });
-  host.run(printer.config).then(
+  host.run(printer.config, printer.hostname).then(
     (r) => post({ kind: 'exit', result: String(r) }),
     (e) => post({ kind: 'exit', result: `error: ${e}` }));
 }
@@ -315,7 +317,8 @@ self.onmessage = (e: MessageEvent<ToKlipper>) => {
     chargeHost = m.host;
     host?.setChargeHost(chargeHost);
   } else if (m.kind === 'world-set') {
-    world?.set?.(m.change);
+    if (world) world.set?.(m.change);
+    else changesLater.push(m.change);
   } else if (m.kind === 'power-off') {
     dead = true;
     if (pyFS && world?.keep) pyFS.writeFile(keptFile(), JSON.stringify(world.keep()));

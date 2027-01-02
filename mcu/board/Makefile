@@ -20,6 +20,13 @@ src-$(CONFIG_SIM_LDC1612) += simulator/sim_ldc1612.c
 src-$(CONFIG_SIM_LIS2DW_SW) += simulator/sim_lis2dw_sw.c
 src-$(CONFIG_SIM_DELTA) += simulator/sim_delta.c simulator/sim_tmc5160.c
 src-$(CONFIG_SIM_LIS2DW) += simulator/sim_lis2dw.c
+# The Snapmaker U1's: Snapmaker's own code for its chips, on at32/at32.h
+ifneq ($(CONFIG_SIM_U1_MAIN)$(CONFIG_SIM_U1_HEAD),)
+CFLAGS += -Isrc/simulator/at32
+dirs-y += src/stm32
+src-y += simulator/sim_u1.c stm32/inductance_coil.c stm32/power_loss_check.c
+CFLAGS_klipper.elf += -lm
+endif
 
 # Kiln's step glue, as the GD32H7 build has it (mcu/build.sh links its
 # sources into src/stepglue/), on simulated power stages (c5_motor.c). Its

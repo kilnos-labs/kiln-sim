@@ -16,8 +16,9 @@ import type { Plugin } from 'vite';
 
 const PKG = path.resolve(__dirname, 'node_modules/pyodide');
 const CORE = ['pyodide.mjs', 'pyodide.asm.mjs', 'pyodide.asm.wasm', 'python_stdlib.zip', 'pyodide-lock.json'];
-// klipper.worker.ts's loadPackage; numpy only when a calibration imports it (kiln_shims.py)
-const WANT = ['cffi', 'jinja2', 'numpy'];
+// klipper.worker.ts's loadPackage; numpy only when a calibration imports it (kiln_shims.py),
+// cryptography for the U1 (its tags' keys: filament_protocol)
+const WANT = ['cffi', 'jinja2', 'numpy', 'cryptography'];
 
 /** A wheel's bytes: from node_modules/pyodide, else Pyodide's release on
  * jsDelivr (kept in node_modules/pyodide), checked against its sha256 */

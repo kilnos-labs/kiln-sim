@@ -66,6 +66,34 @@ config SIM_DELTA
 config SIM_TACHO
     bool "Input pins that swing at a rate the host sets (fans' tachometers)"
 
+# The Snapmaker U1's two boards (sim_u1.c). mcu/build.sh takes Klipper's own
+# src/stm32/Kconfig out of their tree: the symbols of the chips, which
+# Snapmaker's code tests, are these
+config SIM_U1_MAIN
+    bool "The Snapmaker U1's main board (AT32F403A)"
+    select MACH_AT32F403A
+    select MACH_AT32F4x
+    select HAVE_STEPPER_BOTH_EDGE
+
+config SIM_U1_HEAD
+    bool "A Snapmaker U1 toolhead (AT32F415)"
+    select MACH_AT32F415
+    select MACH_AT32F4x
+    select HAVE_STEPPER_BOTH_EDGE
+
+if SIM_U1_MAIN || SIM_U1_HEAD
+config MACH_AT32F403A
+    bool
+config MACH_AT32F415
+    bool
+config MACH_AT32F4x
+    bool
+# (in Snapmaker's Makefile and its configs, but in no Kconfig of theirs)
+config WANT_SC7A20
+    bool
+    default y
+endif
+
 config SIM_C5_MOTORS
     bool "Creator 5 main board: Kiln's step glue on simulated power stages"
     select GD32H7_CREATOR5_MOTORS

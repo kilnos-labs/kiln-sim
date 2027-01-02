@@ -16,6 +16,7 @@
     "test:ad5x": "node --experimental-wasm-jspi mcu/test/ad5x.mjs",
     "test:flsun": "node --experimental-wasm-jspi mcu/test/flsun.mjs",
     "test:m1d": "node --experimental-wasm-jspi mcu/test/m1d.mjs",
+    "test:u1": "node --experimental-wasm-jspi mcu/test/u1.mjs",
     "test:heads": "node --experimental-wasm-jspi mcu/test/heads.mjs",
     "m1d:firmware": "node --experimental-wasm-jspi mcu/test/m1dfirmware.mjs",
     "preview": "vite preview"

@@ -67,6 +67,8 @@ export class EmulatedPrinter {
   filaments: Filaments | null = null;
   /** the path's points carry the plastic's color, not a slot (the Creator 5) */
   pathColors = false;
+  /** ... the tool that laid them (the U1) */
+  pathTools = false;
   // motor angles (rad), as the emulated motors report them
   angles = [0, 0, 0];
   private origin: Vec4;
@@ -127,7 +129,7 @@ export class EmulatedPrinter {
 
   /**
    * The head's path from the world: its corners, [t s, x, y, z, filament
-   * mm, spool] (world.js, ad5xklipper.js takePath). Lines are laid along it, the filament as the
+   * mm, spool] (world.js, ad5xklipper.js, u1world.js takePath). Lines are laid along it, the filament as the
    * world counted it at each corner
    */
   ingestPath(points: number[][]): void {
@@ -138,7 +140,7 @@ export class EmulatedPrinter {
     }
     for (const [t, x, y, z, e, spool] of points) {
       if (t > this.time) this.time = t;
-      this.lay([x, y, z, 0], e, this.filaments || this.pathColors ? spool : undefined);
+      this.lay([x, y, z, 0], e, this.filaments || this.pathColors || this.pathTools ? spool : undefined);
     }
   }
 

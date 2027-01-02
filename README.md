@@ -32,6 +32,8 @@ localhost); where neither works the sim's own touchscreen takes its place.
   change both.
 - `?printer=flsunt1` or `?printer=flsunv400`: the FLSun deltas, on Kiln's
   Klipper and the sim's own touchscreen ([below](#the-flsun-t1-and-v400)).
+- `?printer=u1`: the Snapmaker U1, on Snapmaker's own Klipper and the sim's own
+  touchscreen ([below](#the-snapmaker-u1)).
 - `?printer=ad5x&nozzle=0.6`: the AD5X with that nozzle size saved (0.2 to
   1 mm, 0.4 without it), also in the top bar. In the tests:
   `startPrinter({ nozzle: 0.6 })`.
@@ -672,21 +674,45 @@ The checkout needs `klipper/common/kiln-multihead.cfg` and, for the M1D,
 
 ### The Snapmaker U1
 
-The U1 (`?engine=emulated&printer=u1`) runs in the tab: its main board
-(AT32F403A) and its four toolhead boards (AT32F415, on USB), five QEMU
-machines in `qemu/hw/arm/kiln_u1.c`, with Snapmaker's own klippy in Pyodide
-in lockstep. All of it is built from the Klipper source Snapmaker publishes:
+The U1 (`?printer=u1`) runs in the tab like the Creator 5 and the AD5X: its
+main board (AT32F403A) and its four toolhead boards (AT32F415) as Klipper's
+own MCU code in WebAssembly, under Snapmaker's own klippy and config, all
+from the Klipper source Snapmaker publishes
+(https://github.com/Snapmaker/u1-klipper, GPLv3, release 2.1.0). `src/u1/` has
+it built, so a fresh clone and kilnos.org run it as they are. To build it
+again (needs `arm-none-eabi-gcc` and docker):
+
+    py/u1/stage_u1_wasm.sh
+
+It clones that source into `build/u1/`, builds both boards twice (for the
+chips, with Snapmaker's `lava/at32f403a_config` and `at32f415_config`, for
+the real builds' dictionaries, and as WebAssembly, `mcu/build.sh`) and packs
+klippy. Nothing in it comes from the printer's own firmware file. Snapmaker's
+code for the toolheads' coil and the power-loss check runs as it is, on
+stand-ins for the chip maker's library (`mcu/board/at32/`).
+
+`npm run test:u1` homes it, changes heads, calibrates on the hole under the
+plate, unloads and loads a lane, and prints on two heads, a printer each at
+the same time; `node --experimental-wasm-jspi mcu/test/u1.mjs hole` runs one
+of them.
+
+The same firmware as it would be flashed runs on five QEMU machines
+(`qemu/hw/arm/kiln_u1.c`) with `?engine=emulated&printer=u1`:
 
     git clone https://github.com/Snapmaker/u1-klipper.git
     git -C u1-klipper checkout 7ac453b5      # release 2.1.0
     py/stage.sh && py/u1/stage_u1.sh u1-klipper
 
-`py/u1/stage_u1.sh` builds both firmware images with Snapmaker's configs
-(`public/fw/u1-main.bin`, `u1-head.bin`) and packs its klippy and its
-`lava/printer.cfg` as `public/klippy/u1.zip`. The QEMU build has to be one
-with `kiln_u1.c` in it (`qemu/setup.sh`, `qemu/wasm/build.sh`).
+`py/u1/stage_u1.sh` puts both images in `public/fw/` (`u1-main.bin`,
+`u1-head.bin`) and klippy in `public/klippy/u1.zip`. The QEMU build has to be
+of this tree (`qemu/setup.sh`, `qemu/wasm/build.sh`): an older one still has
+the docks, feeders and heaters in it and doesn't go with this `u1world.js`.
+`npm run test:u1 -- --qemu` is the test above on these boards.
 
-Modeled between the boards (`src/emu/u1world.js`): the four docks and the
+Both kinds of boards have their motors, the drivers and the walls the motors
+stall at (`qemu/hw/arm/kiln_u1_motion.h`), and the same printer around them.
+
+Modeled around the boards (`src/emu/u1world.js`): the four docks and the
 hall sensors that tell a parked head from a held one, each head's
 inductance coil over the bed (homing Z, the mesh, the XYZ offset
 calibration's hole), the feeders with their switches, the heaters, the top
@@ -696,10 +722,12 @@ Snapmaker's reader takes only MIFARE Classic tags with its signature, so
 the tags the page can make read as no spool, as on the printer; a dump of
 a real one can be loaded from a file.
 
-Not here: Snapmaker's touchscreen and the other programs on its host, its
+Not here: HelixScreen for it (the touchscreen is the sim's own), Snapmaker's
+touchscreen and the other programs on its host, its flow calculator, its
 cameras (and the detection that runs on them), and its cloud (paho-mqtt has
-no broker). The plate's thickness and the calibration hole's size are
-guesses. The simulated engine (`?engine=sim&printer=u1`) has the same model
+no broker). The heads' accelerometers read 0. The plate's
+thickness, the calibration hole's size and how the coils' frequency follows
+the bed are guesses. The simulated engine (`?engine=sim&printer=u1`) has the same model
 and its tool changes without any firmware.
 
 ### Firmware images
@@ -773,7 +801,8 @@ Two licenses, by directory; each file says which in its header
 - **Everything outside `qemu/`**: GNU GPL v3 or later (`LICENSE`): the
   page, the simulated printer, klippy's lockstep host (`py/`, with
   Klipper's klippy, GPLv3), the spikes. The committed WebAssembly builds
-  come from GPLv3 sources: `src/mcu/wasm/` from Klipper, `src/m1d/` from
+  come from GPLv3 sources: `src/mcu/wasm/` from Klipper, `src/u1/` from
+  Snapmaker's, `src/m1d/` from
   Sovol's fork of it, `src/motor/wasm/`
   from Kiln OS's step glue with SimpleFOC (MIT) compiled in; their
   `BUILD.txt` says which versions.

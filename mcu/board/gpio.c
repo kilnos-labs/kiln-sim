@@ -26,12 +26,20 @@
 #if CONFIG_SIM_DELTA
 #include "sim_delta.h" // delta_out
 #endif
+#define SIM_U1 (CONFIG_SIM_U1_MAIN || CONFIG_SIM_U1_HEAD)
+#if SIM_U1
+#include "sim_u1.h" // u1_out
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
 #define EXPORT EMSCRIPTEN_KEEPALIVE
 #else
 #define EXPORT
+#endif
+
+#if SIM_U1
+#define I2C_BUS_SUCCESS 0 // (Snapmaker's older Klipper has no status)
 #endif
 
 #define NPINS 256
@@ -157,6 +165,12 @@ gpio_out_write(struct gpio_out g, uint8_t val)
         return;
     }
 #endif
+#if SIM_U1
+    if (u1_out(g.pin, val)) {
+        out_level[g.pin] = val;
+        return;
+    }
+#endif
     if (out_level[g.pin] != val) {
         out_level[g.pin] = val;
         event(g.pin, val);
@@ -204,6 +218,11 @@ gpio_in_read(struct gpio_in g)
     int bit = delta_in(g.pin);
     if (bit >= 0)
         return bit;
+#endif
+#if SIM_U1
+    int u1 = u1_in(g.pin);
+    if (u1 >= 0)
+        return u1;
 #endif
 #if CONFIG_SIM_TACHO
     if (tacho[g.pin].rate)
@@ -282,6 +301,9 @@ spi_transfer(struct spi_config config, uint8_t receive_data, uint8_t len, uint8_
     return;
 #elif CONFIG_SIM_LIS2DW
     lis2dw_spi(receive_data, len, data);
+    return;
+#elif SIM_U1
+    u1_spi(config.bus, receive_data, len, data);
     return;
 #endif
     if (receive_data)

@@ -16,10 +16,15 @@ EXPECTED_CONFIG = {
     # generic default either way
 }
 
+# ... and what only the simulated one has where the real one is on USB (the
+# U1's toolheads): every board's port here is the serial queue
+SERIAL_ONLY = ("RECEIVE_WINDOW", "SERIAL_BAUD")
+
 # What a real board has that klippy doesn't use here, by a word of its
 # declaration: the M1D's SD card port (its boards have none), and what
-# its CAN bridge and I2C ports report when their hardware fails
-NOT_SIMULATED = ("sdio", "usb_canbus_state", "ldc1612_i2c_report")
+# its CAN bridge and I2C ports report when their hardware fails; the
+# Snapmaker U1's main board is a CAN bridge too, with nothing on its bus
+NOT_SIMULATED = ("sdio", "usb_canbus_state", "ldc1612_i2c_report", "canbus_id")
 
 
 def load(path):
@@ -59,6 +64,8 @@ def check(real, sim):
     for key in sorted(set(real["config"]) | set(sim["config"])):
         rv, sv = real["config"].get(key), sim["config"].get(key)
         if sv is None and any(w in key for w in NOT_SIMULATED):
+            continue
+        if rv is None and key in SERIAL_ONLY:
             continue
         if rv != sv and key not in EXPECTED_CONFIG:
             bad.append("  constant %s: real %r, sim %r" % (key, rv, sv))

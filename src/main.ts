@@ -50,19 +50,20 @@ function makePrinter(profile: PrinterProfile): SimPrinter {
 
 const params = new URLSearchParams(location.search);
 // The page's default: a printer on Kiln OS's Klipper (?engine=klipper), the
-// Creator 5 Pro or ?printer=ad5x, flsunt1, flsunv400 (with neither in the
+// Creator 5 Pro or ?printer=ad5x, flsunt1, flsunv400, m1d, u1 (with neither in the
 // address the page asks first, src/start.ts), with Kiln's HelixScreen on its
-// touchscreen (?screen=helix; the FLSuns have no build of it yet: the sim's). ?engine=sim is the simulated printer (the
+// touchscreen (?screen=helix; the FLSuns and the U1 have no build of it yet: the sim's). ?engine=sim is the simulated printer (the
 // TypeScript engine, any printer), as is any other ?printer=; ?screen=sim
 // the sim's own touchscreen on Klipper
-// (the Sovol M1D runs Sovol's Klipper, py/m1d/stage_m1d.sh)
-const KLIPPER_ALL: KlipperPrinter[] = ['creator5pro', 'ad5x', 'flsunt1', 'flsunv400', 'm1d'];
+// (the Sovol M1D runs Sovol's Klipper, py/m1d/stage_m1d.sh, the
+// Snapmaker U1 Snapmaker's, py/u1/stage_u1_wasm.sh)
+const KLIPPER_ALL: KlipperPrinter[] = ['creator5pro', 'ad5x', 'flsunt1', 'flsunv400', 'm1d', 'u1'];
 const KLIPPER_IDS: readonly string[] = KLIPPER_ALL;
 const engineParam = params.get('engine')
   ?? (params.has('printer') && !KLIPPER_IDS.includes(params.get('printer')!) ? 'sim' : 'klipper');
 // (kilnos.org has the builds of the release helix/RELEASE names: the M1D's
 // screen is the sim's until its build is in one)
-const noHelix = engineParam === 'klipper' && (FLSUN_DELTAS.some((p) => p.id === params.get('printer'))
+const noHelix = engineParam === 'klipper' && (FLSUN_DELTAS.some((p) => p.id === params.get('printer')) || params.get('printer') === 'u1'
   || (import.meta.env.VITE_SITE === '1' && params.get('printer') === 'm1d' && !helixSums.includes(' helix-screen-m1d.wasm')));
 const screenParam = noHelix ? 'sim' : params.get('screen') ?? (engineParam === 'klipper' ? 'helix' : 'sim');
 // HelixScreen needs shared memory: on a host that doesn't isolate the page,
@@ -110,6 +111,7 @@ const moon = new SimMoonraker(printer);
 // the M1D: two heads, so a follower of its own
 const m1d = klipperEngine && profile.id === 'm1d' ? new EmulatedM1d(profile) : null;
 const emu = emulated && !boardProfile && !m1d ? new EmulatedPrinter(profile) : null;
+if (emu && profile.id === 'u1') emu.pathTools = true;
 const delta = m1d ?? (boardProfile ? new EmulatedDelta(profile) : null);
 const klippy = emulated ? new KlippyTransport() : null;
 const transport: Transport = klippy ?? moon;
@@ -167,7 +169,7 @@ printer.onReset = () => scene.resetPart();
 
 const screenHost = document.getElementById('screen') as HTMLElement;
 const panel = new Panel(screenHost, transport, {
-  title: profile.id === 'm1d' ? profile.name : undefined, // (not on Kiln OS)
+  title: ['m1d', 'u1'].includes(profile.id) ? profile.name : undefined, // (not on Kiln OS)
   // on Klipper, another printer is the simulated one: a new page; on the
   // emulated boards (QEMU), the printers they boot
   profiles: (klipperEngine ? [...PROFILES, ...KLIPPER_PROFILES.filter((p) => !PROFILES.includes(p))] : emulated ? EMULATED_PROFILES : PROFILES).map((p) => ({ id: p.id, name: p.name })),
@@ -411,6 +413,8 @@ function openPrinter(engine: Engine, id: string): void {
   location.search = q.toString();
 }
 
+// (their makers' Klipper, not Kiln OS's)
+const OWN_KLIPPER = ['m1d', 'u1'];
 // The printer picker in the top bar: every printer the page can show
 const picker = document.getElementById('printer-pick') as HTMLSelectElement;
 for (const [label, list, engine, suffix] of [
@@ -424,7 +428,7 @@ for (const [label, list, engine, suffix] of [
   for (const p of list) {
     const o = document.createElement('option');
     o.value = `${engine}:${p.id}`;
-    o.textContent = p.name + (p === SOVOL_M1D ? ': its own Klipper' : suffix);
+    o.textContent = p.name + (engine === 'klipper' && OWN_KLIPPER.includes(p.id) ? ': its own Klipper' : suffix);
     group.appendChild(o);
   }
   picker.appendChild(group);
@@ -824,7 +828,7 @@ function updateEmuReadout(e: EmulatedPrinter): void {
   }
   const turns = e.angles.map((a) => a / (Math.PI * 2));
   readout.innerHTML = `
-    <div><span>Firmware</span><b>${klipperEngine ? `${profile.id === 'creator5pro' ? 4 : 3} MCUs, Klipper's code` : '3 MCUs, emulated'}</b><small>${klipperEngine ? (profile.id === 'creator5pro' ? `${state}; ${motorsLabel}` : state) : state}</small></div>
+    <div><span>Firmware</span><b>${klipperEngine ? `${({ creator5pro: 4, u1: 5 } as Record<string, number>)[profile.id] ?? 3} MCUs, Klipper's code` : '3 MCUs, emulated'}</b><small>${klipperEngine ? (profile.id === 'creator5pro' ? `${state}; ${motorsLabel}` : state) : state}</small></div>
     <div><span>Motor A</span><b>${turns[0].toFixed(3)} rev</b></div>
     <div><span>Motor B</span><b>${turns[1].toFixed(3)} rev</b></div>
     <div><span>Motor Z</span><b>${turns[2].toFixed(3)} rev</b></div>
@@ -959,8 +963,9 @@ requestAnimationFrame(frame);
 Object.assign(window as unknown as Record<string, unknown>, { sim: { get printer() { return printer; }, moon, scene, panel, emu, delta, klippy } });
 
 // The Peripherals card: the hardware plugged into the printer's host. On
-// the emulated deltas, AD5X and U1, and on the emulated Creator 5 with Kiln OS's config
-const periph = (delta && boardProfile?.board) || (!delta && emulated && !klipperEngine && kilnConfig)
+// the emulated deltas, AD5X and U1, and on the emulated Creator 5 with Kiln OS's config;
+// the U1's on Klipper's own MCU code too
+const periph = (delta && boardProfile?.board) || (klipperEngine && profile.id === 'u1') || (!delta && emulated && !klipperEngine && kilnConfig)
   ? loadPeripherals(profile.id) : null;
 // the V400's accelerometer board, emulated: the flash it kept (null: none on this printer, or
 // no image of FLSun's firmware here: the board in WebAssembly then)
@@ -988,10 +993,10 @@ if (periph) {
     setIfsPower: (on) => session?.setIfsPower(on),
     setIfsFault: (fault) => session?.setIfsFault(fault),
     setIfsSpool: (lane, on) => session?.setIfsSpool(lane, on),
-    setU1Hat: (on) => { session?.setU1Hat(on); scene.setHat(on); if (!on) scene.setFans([0, 0]); },
-    setU1Plate: (on) => { session?.setU1Plate(on); scene.setPlate(on); },
-    setU1Lane: (lane, st) => session?.setU1Lane(lane, st),
-    setU1Tag: (lane, tag) => session?.setU1Tag(lane, tag),
+    setU1Hat: (on) => { session?.setU1Hat(on); ksession?.setWorld({ hat: on }); scene.setHat(on); if (!on) scene.setFans([0, 0]); },
+    setU1Plate: (on) => { session?.setU1Plate(on); ksession?.setWorld({ plate: on }); scene.setPlate(on); },
+    setU1Lane: (lane, st) => { session?.setU1Lane(lane, st); ksession?.setWorld({ lane, state: st }); },
+    setU1Tag: (lane, tag) => { session?.setU1Tag(lane, tag); ksession?.setWorld({ lane, tag }); },
     u1Spools: (colors) => scene.setSpools(colors),
     adxlEmulated: adxlReady.then((b) => !!b),
     plugAdxl: (on) => session?.plugUsbBoard(on),
@@ -1111,7 +1116,7 @@ let printerScreen: () => void = () => {};
 // it was asked for: then it shows as soon as it is)
 let printerScreenDue = false;
 const showPrinterScreen = () => { printerScreenDue = true; printerScreen(); };
-// Kiln OS's Klipper (the M1D: its own): the boards, klippy and the printer in a worker
+// Kiln OS's Klipper (the M1D, the U1: their own): the boards, klippy and the printer in a worker
 const follower = emu ?? m1d;
 if (klipperEngine && follower && klippy && !reloading && !powerOff) {
   // the M1D's Peripherals card: its filaments, nozzles and optional boards
@@ -1141,6 +1146,7 @@ if (klipperEngine && follower && klippy && !reloading && !powerOff) {
       onWorld: (w) => {
         for (const l of w.log) klippy.console(`world: ${l}`, 'response');
         if (m1d && w.m1d) m1d.take(w.m1d);
+        if (w.u1) { periphView?.u1Fans(w.u1.fans); periphView?.u1Lanes(w.u1.lanes); scene.setFans(w.u1.fans); }
         if (!emu) return;
         emu.angles = w.angles;
         emu.filaments = w.filaments ?? null;
@@ -1151,6 +1157,8 @@ if (klipperEngine && follower && klippy && !reloading && !powerOff) {
         if (w.hands) { emu.pathColors = true; scene.setHands(w.hands); hands?.update(w.hands, w.tool); }
       },
     });
+    const u1 = periph && u1Setup(periph, profile.id);
+    if (u1) ksession.setWorld({ setup: u1 });
     const [cx, cy] = bedCenter(profile);
     let printTime = 0;
     klippy.time = () => (printTime = Math.max(printTime, follower.time));

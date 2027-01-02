@@ -7,7 +7,7 @@
 
 import type { HeaterModel } from './heater';
 import type { Limits } from './planner';
-import { U1_HEAD_PATHS } from '../emu/u1world.js';
+import { U1_HEAD_PATHS } from '../emu/u1paths.js';
 
 export interface PrinterProfile {
   id: string;

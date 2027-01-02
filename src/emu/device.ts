@@ -5,7 +5,7 @@
 // Copyright (C) 2026  Hunter Laux
 // This file may be distributed under the terms of the GNU GPLv3 license.
 
-export type KlipperPrinter = 'creator5pro' | 'ad5x' | 'm1d' | 'flsunt1' | 'flsunv400';
+export type KlipperPrinter = 'creator5pro' | 'ad5x' | 'm1d' | 'flsunt1' | 'flsunv400' | 'u1';
 
 export interface SimDevice {
   /** Kiln's device id and codename (device.toml) */
@@ -66,5 +66,15 @@ export const DEVICES: Record<KlipperPrinter, SimDevice> = {
     compatible: 'flsun,v400\0', cpu: { desc: 'Cortex-A7 (simulated)', processor: 'armv7l', bits: '32bit', count: 4, memory: 1048576 }, os: KILN_OS, data: KILN_DATA,
     spools: ['FLSun V400'],
     center: [0, 0],
+  },
+  // (`compatible` made up too, for the same reason)
+  u1: {
+    id: 'u1', codename: 'lava', name: 'Snapmaker U1', model: 'U1',
+    compatible: 'snapmaker,u1\0rockchip,rk3562\0',
+    cpu: { desc: 'Rockchip RK3562 (simulated)', processor: 'aarch64', bits: '64bit', count: 4, memory: 1048576 },
+    os: { name: 'Snapmaker U1 (simulated)', id: 'buildroot', version: '2.1.0', codename: '', like: '' },
+    data: '/home/lava/printer_data',
+    spools: ['U1 T0', 'U1 T1', 'U1 T2', 'U1 T3'],
+    center: [135, 135],
   },
 };

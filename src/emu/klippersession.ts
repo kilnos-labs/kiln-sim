@@ -42,7 +42,7 @@ export interface KlipperSession {
   hand(what: HandAction, tool: number, spool?: Spool): void;
   /** Charge klippy's work to the printer's clock as on this host ('t1', 'v400'), or not */
   setHost(host: string | null): void;
-  /** A change made by hand on the Peripherals card (the M1D: m1dworld.js, set()) */
+  /** A change made by hand on the Peripherals card (the M1D: m1dworld.js, set(); the U1: u1host.ts) */
   setWorld(change: Record<string, unknown>): void;
   /** Pull the plug: the disk as it is (the session is dead after) */
   powerOff(): Promise<DiskFiles>;

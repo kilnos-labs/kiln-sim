@@ -83,6 +83,7 @@ enum {
     EV_TIMER_REG = 3,   /* unit timer, index register offset, value */
     EV_RESET = 4,       /* value: RCU_RSTSCK flags after the reset */
     EV_PC = 9,          /* KB_PROFILE: value the PC, index the IPSR */
+    EV_PWM = 10,        /* unit port, index pin, value duty (0-255) */
     IN_GPIO_LEVEL = 0x81, /* unit port, index pin, value level */
     IN_RESET = 0x83,      /* reset the board (its NRST); unit 1: its supply, value 0 off / 1 on */
     IN_VALUE = 0x84,      /* a machine's own input: unit, index, value */

@@ -9,6 +9,8 @@
 //
 // This file may be distributed under the terms of the GNU GPLv3 license.
 
+import { heat } from './heater.js';
+
 const EV_GPIO_LEVEL = 1;
 const TAU = Math.PI * 2;
 const AMBIENT_C = 25;
@@ -333,18 +335,8 @@ export class M1dWorld {
   }
 
   _heat(h, to) {
-    let dt = to - h.t;
-    if (dt <= 0) return;
-    h.t = to;
-    const n = Math.max(1, Math.ceil(dt / HEAT_S));
-    dt /= n;
     // (what stands in the chamber is in its air)
-    const room = h.name === 'chamber' ? AMBIENT_C : this.air;
-    for (let i = 0; i < n; i++) {
-      const flow = h.g * (h.core - h.temp);
-      h.core += (dt * ((h.on ? h.watts : 0) - flow - h.loss * (h.core - room))) / h.block;
-      h.temp += (dt * (flow - (h.wall ?? 0) * (h.temp - room))) / h.side;
-    }
+    heat(h, to, h.name === 'chamber' ? AMBIENT_C : this.air);
   }
 
   _thermistor(board, p, curve, temp) {

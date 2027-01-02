@@ -100,8 +100,10 @@ function finish(w: Writer, part: Part): string {
   return [...head, ...w.lines].join('\n') + '\n';
 }
 
-/** A sample for another maker's start and end macros: the Sovol M1D's, as its slicer calls them */
+/** A sample for another maker's start and end macros: the Sovol M1D's and the Snapmaker U1's, as their slicers call them */
 export function forPrinter(id: string, gcode: string): string {
+  if (id === 'u1') // (its PRINT_START leaves homing and heating to the file)
+    return gcode.replace(/^PRINT_START BED=(\S+) EXTRUDER=(\S+)$/m, 'PRINT_START\nG28\nM104 S$2 T0\nM190 S$1\nM109 S$2 T0\nT0');
   if (id !== 'm1d') return gcode;
   return gcode
     .replace(/^PRINT_START BED=(\S+) EXTRUDER=(\S+)$/m, 'M190 S$1\nSTART_PRINT\nM109 S$2 T0\nT0')

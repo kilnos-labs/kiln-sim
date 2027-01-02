@@ -10,6 +10,8 @@ import type { CanBus } from './canbus.js';
 import type { KlipperPrinter } from './device.ts';
 import type { M1dPath } from './m1dfollow';
 import { M1D_BOARDS } from './m1dworld.js';
+import { U1_HEAD_PATHS } from './u1paths.js';
+import type { U1Change } from './u1host';
 import c5Zip from '../kiln/klippy.zip?url';
 import c5MainWasm from '../mcu/wasm/main.wasm?url';
 import c5FocWasm from '../mcu/wasm/main-foc.wasm?url';
@@ -26,6 +28,9 @@ import m1dZip from '../m1d/klippy.zip?url';
 import m1dBridgeWasm from '../m1d/m1d-bridge.wasm?url';
 import m1dF407Wasm from '../m1d/m1d-f407.wasm?url';
 import m1dF103Wasm from '../m1d/m1d-f103.wasm?url';
+import u1Zip from '../u1/klippy.zip?url';
+import u1MainWasm from '../u1/u1-main.wasm?url';
+import u1HeadWasm from '../u1/u1-head.wasm?url';
 
 export interface BoardFiles {
   name: string;
@@ -62,7 +67,9 @@ export interface World {
   filaments?(): Filaments;
   /** the M1D: where its two heads have been since the last call, its docks and lanes */
   m1d?(): M1dPath;
-  /** a change made by hand on the page's Peripherals card (the M1D), or the filament at an FLSun's sensor */
+  /** the U1: its top cover's fans (rpm), filament at each head's switch */
+  u1?(): U1State;
+  /** a change made by hand on the page's Peripherals card (the M1D, the U1), or the filament at an FLSun's sensor */
   set?(change: Record<string, unknown>): void;
   /** what a power cut leaves as it is, for the next start's `kept` */
   keep?(): unknown;
@@ -72,6 +79,7 @@ export interface World {
   hand?(what: HandAction, tool: number, spool?: Spool): void;
   hands?(): Hands;
 }
+export interface U1State { fans: number[]; lanes: boolean[] }
 /** What a hand does with a toolhead */
 export type HandAction = 'take' | 'back' | 'wipe' | 'smear' | 'out' | 'in' | 'cut' | 'pull' | 'feed';
 export interface Spool { color: number; type: string }
@@ -87,6 +95,8 @@ export interface KlipperPrinterSetup {
   /** klippy's config, and where its virtual_sdcard looks */
   config: string;
   gcodes: string;
+  /** the host's name, where its klippy looks at it */
+  hostname?: string;
   /** Files the zip hasn't got (path: text), put in place before the disk a power cut left */
   files?: () => Promise<Record<string, string>>;
   /** Pyodide packages its klippy imports beyond cffi and jinja2 */
@@ -242,4 +252,35 @@ const flsun = (printer: 'flsunt1' | 'flsunv400', cfg: () => Promise<{ default: s
 const flsunt1 = flsun('flsunt1', () => import('../../py/config/t1-stage-b.cfg?raw'));
 const flsunv400 = flsun('flsunv400', () => import('../../py/config/v400-stage-b.cfg?raw'));
 
-export const KLIPPER_PRINTERS: Record<KlipperPrinter, KlipperPrinterSetup> = { creator5pro, ad5x, m1d, flsunt1, flsunv400 };
+// The Snapmaker U1 on Snapmaker's own Klipper, from its published source, with
+// its config (py/u1/stage_u1_wasm.sh makes src/u1/): the main board and four
+// toolheads, two builds
+const U1_DATA = '/home/lava/printer_data';
+const u1: KlipperPrinterSetup = {
+  zip: u1Zip,
+  config: `${U1_DATA}/config/printer.cfg`,
+  gcodes: `${U1_DATA}/gcodes`,
+  hostname: 'lava',
+  packages: ['numpy', 'cryptography'],
+  boards: () => [
+    { name: 'main', path: '/dev/kiln', load: () => import('../u1/u1-main.mjs'), wasm: u1MainWasm, dict: () => import('../u1/u1-main.dict?raw') },
+    ...U1_HEAD_PATHS.map((path, i) => (
+      { name: `e${i}`, path, load: () => import('../u1/u1-head.mjs'), wasm: u1HeadWasm, dict: () => import('../u1/u1-head.dict?raw') })),
+  ],
+  async world([main, ...heads], _plant, kept) {
+    const [{ U1World }, { U1Host }] = await Promise.all([import('./u1world.js'), import('./u1host')]);
+    const w = new U1World({ main, heads, kept: kept as object | undefined }), host = new U1Host();
+    host.attach(w, !!kept);
+    return {
+      world: {
+        update: () => w.update(), position: () => w.position(), takePath: () => w.takePath(),
+        recentMotion: (s) => w.recentMotion(s), log: w.log,
+        angles: () => w.angles(), events: () => [], tool: () => w.heldTool(),
+        u1: () => ({ fans: w.fans.slice(), lanes: w.lanes.slice() }),
+        set: (change) => host.set(change as U1Change), keep: () => w.keep(),
+      },
+    };
+  },
+};
+
+export const KLIPPER_PRINTERS: Record<KlipperPrinter, KlipperPrinterSetup> = { creator5pro, ad5x, m1d, flsunt1, flsunv400, u1 };

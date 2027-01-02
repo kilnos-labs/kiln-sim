@@ -1,11 +1,11 @@
 // The printer's disk across a power cut (the page's power button): the
 // folders klippy writes and reads back after a boot, as a real printer's
 // eMMC keeps them: its config and saved variables, the G-code files, Kiln's
-// power-loss checkpoint (~/printer_data on the FLSun printers and the M1D).
+// power-loss checkpoint (~/printer_data on the FLSun printers, the M1D and the U1).
 //
 // This file may be distributed under the terms of the GNU GPLv3 license.
 
-export const DISK_DIRS = ['/home/klipper/printer_data', '/home/pyodide/printer_data', '/home/sovol/printer_data'];
+export const DISK_DIRS = ['/home/klipper/printer_data', '/home/pyodide/printer_data', '/home/sovol/printer_data', '/home/lava/printer_data'];
 
 // ... and what Kiln keeps about the V400's accelerometer board: the backup
 // of FLSun's firmware (kiln-flsun-adxl) and "Keep stock" at its prompt, kept
